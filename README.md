@@ -3,7 +3,7 @@
 **Give Claude Code an ML paper, get back an interactive explainer you can actually follow.**
 
 A [Claude Code](https://claude.com/claude-code) skill that turns a difficult paper or model into a web page built around
-one everyday analogy, plus two exact TikZ figures. It is written for a reader who knows only basic ML, CS and math.
+one everyday analogy, plus two exact TikZ figures.
 
 ```
 /explain-ml-paper https://arxiv.org/abs/2603.19312
