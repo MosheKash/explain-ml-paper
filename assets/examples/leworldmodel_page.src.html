@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LeWorldModel explained</title>
+<meta name="claude:search" content="An interactive walk-through of the LeWorldModel paper (JEPA world model with SIGReg). Step through training and planning, train a miniature version live to watch collapse happen, turn the action dials, read the PyTorch code line by line, and test yourself. Told through one story about a pool player's notebook.">
+<link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600;700&family=Figtree:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+{{KIT_CSS}}
+/* this paper's story: a pool table */
+:root{--field:#0c4a3b;--field-ink:#f7f5ea;--field-soft:#b4d3c6;--accent:#a9d8f2;--accent-ink:#08251d;--wood:#6d3b1f}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:28px 48px;align-items:center}
+.cloth{border:14px solid var(--wood);border-radius:22px;background:#12604c;box-shadow:0 10px 26px #0006}
+.cloth canvas{display:block;width:100%;background:#12604c!important;border:0!important;border-radius:8px!important}
+.sees{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}.sees span{border:1.5px solid var(--learn-e);background:var(--learn);border-radius:8px;padding:9px;text-align:center;font-size:15px}.sees .off{background:none;border:1.5px dashed var(--rule);color:var(--soft)}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+</style></head><body>
+
+<header class="band field"><div class="hero">
+<div><h1>LeWorldModel, played on a pool table</h1>
+<p class="lead" style="margin-top:16px">A network that looks at a picture, boils it down to 192 numbers, and predicts what those numbers become after an action. A robot can then rehearse hundreds of plans in its head and do only the best one.</p>
+<div class="sig"><div><b>What is trained</b><div class="f"><i class="v">f</i>(<span class="arg"><dfn data-g="history">last 3 images</dfn></span>, <span class="arg"><dfn data-g="block">their actions</dfn></span>) → <span class="arg"><dfn data-g="zhat">the next image's 192 numbers</dfn></span></div><span class="soft">The right answer comes from the video itself: run the real next image through the same encoder. Nobody labels anything.</span></div>
+<div><b>What runs on the robot</b><div class="f">search(<span class="arg">image now</span>, <span class="arg">goal image</span>) → <span class="arg">5 action blocks</span></div><span class="soft">A fixed search that keeps asking the frozen <i class="v">f</i> "what if?". It has no training of its own.</span></div></div>
+</div>
+<div><div class="cloth"><canvas id="hero-table" role="img" aria-label="A ball on a pool table. Faint lines are 300 imagined plans; they tighten round by round onto the target ring."></canvas></div>
+<p class="small" style="margin:12px 0 0" id="hero-say">Each faint line is one imagined plan.</p></div>
+</div></header>
+
+<section class="band" id="story" data-nav="The story"><h2>One story for the whole paper</h2>
+<p class="lead">A pool player cannot hold every detail of the table in mind: the grain of the cloth, the glare of the lamp. Before each shot they jot a short note about what matters. A good player can read a note, think of a shot, and say what the next note will be.</p>
+<div class="analogy"><h3>Who is who</h3><div id="who"></div>
+<p class="breaks"><b>Where the story breaks.</b> Nobody can read these notes: they are 192 numbers the network invents for itself. The player learns only from old recordings and never from its own rehearsals. And the real tests in the paper are pushing a block, moving a cube, steering an arm and crossing two rooms, not pool.</p></div>
+</section>
+
+<section class="band tint" id="why" data-nav="Why this design"><h2>The lazy notebook: why this is hard</h2>
+<div class="two"><div>
+<p><b>Why not predict the next picture?</b> One image here is 224 × 224 pixels in 3 colours, about 150,000 numbers, and most of them (texture, light, noise) do not matter for control. Predicting all of them spends effort on the wrong things.</p>
+<p><b>The <dfn data-g="jepa">JEPA</dfn> idea.</b> Squeeze each image into a short <dfn data-g="latent">vector</dfn> with an <dfn data-g="encoder">encoder</dfn>, and predict the next image's <i>vector</i> instead of its pixels.</p>
+<p><b>The catch: <dfn data-g="collapse">collapse</dfn>.</b> The encoder writes both the note and the answer key. It can cheat by writing the same note for every table. Every guess is then perfect, and every note is useless.</p>
+</div><div>
+<p><b>Earlier fixes.</b> Take the targets from a slowly updated copy of the encoder (<dfn data-g="ema">EMA</dfn>), block learning through the targets (<dfn data-g="sg">stop-gradient</dfn>), use a frozen pretrained encoder (DINO-WM), or balance a seven-term loss (PLDM). Each adds machinery or limits what can be learned.</p>
+<p><b>This paper's fix.</b> One extra loss term, <dfn data-g="sigreg">SIGReg</dfn>: the notes of a batch must spread out like a round, bell-shaped cloud. "Same note every time" fails that test badly. The result is two loss terms and one knob, <dfn data-g="lambda"><i class="v">λ</i></dfn>, with everything trained together from raw pixels.</p>
+</div></div>
+<h3>Try it: train a tiny one and make it cheat</h3>
+<p>This is a real, very small JEPA training in your browser. Its "image" is 4 numbers: the ball's position (2) and lamp glare that is pure chance (2). Its note is 2 numbers, so you can see every note as a dot. Dots are coloured by where the ball really is. Set <i class="v">λ</i> to 0 and watch.</p>
+<div class="demo"><div><canvas id="cloud" role="img" aria-label="Cloud of notes, one dot per table"></canvas></div>
+<div><div id="lam"></div><div class="row"><button class="btn go" id="mini-run">Pause</button><button class="btn" id="mini-new">Start from scratch</button></div>
+<div id="ang" style="margin-top:18px"></div><canvas id="shadow" role="img" aria-label="Histogram of the shadow against a bell curve"></canvas>
+<p class="small" style="margin-top:8px">The cloud's shadow along the dashed line. The curve is the bell shape SIGReg wants.</p>
+<div class="read" id="mini-say" aria-live="off"></div></div></div>
+<p class="small">A toy with straight-line maps in place of the networks. The SIGReg formula is the one in the released code (17 checkpoints from 0 to 3), with 16 random directions per update instead of 1024.</p>
+</section>
+
+<section class="band" id="parts" data-nav="The parts"><h2>The parts and how they fit</h2>
+<p>Every part is a function: it takes something, gives something, and is there for a reason. Blue parts are trained, grey ones are fixed rules, pink ones are scores. Pick a thing below to see who makes it and who uses it.</p>
+<div id="map"></div></section>
+
+<section class="band tint" id="training" data-nav="Training"><h2>Training: one batch, step by step</h2>
+<p>Show the model short clips. It learns to write notes and to guess the next note, both at once and from scratch. Press Next, use the arrow keys, or click any box to jump to its step.</p>
+<div id="train"></div></section>
+
+<section class="band" id="predictor" data-nav="Inside the predictor"><h2>Inside the predictor: the action turns dials</h2>
+<div class="two"><div>
+<p>The obvious way to use an action is to add it to the note. But "push right" does nothing when the ball is already against the cushion, so the effect must depend on what the note says.</p>
+<p>LeWorldModel never adds the action. In each of the 6 <dfn data-g="block6">blocks</dfn>, a small layer turns the action into <b>three dials</b> for attention and three more for the <dfn data-g="mlp">MLP</dfn>: <b>scale</b> stretches each number of the note, <b>shift</b> moves it, and <b>gate</b> decides how much of the block's change is kept. This is <dfn data-g="adaln">AdaLN-zero</dfn>.</p>
+<p><b>Why "zero"?</b> All dials start at 0. With the gate at 0 a block passes the note through untouched, so actions fade in during training instead of shaking it from the first step.</p></div>
+<div class="analogy" style="margin:0"><h3>The mixing desk</h3><p>Think of the note as music running through a sound desk. The action does not add a new instrument. It moves the sliders: some channels louder (scale), some raised or lowered (shift), and one master fader for how much of the processed sound reaches the speakers (gate).</p><p class="breaks"><b>Where it breaks.</b> A desk has one slider per channel set by hand. Here each of the 192 numbers gets its own scale, shift and gate, and the network learns how actions set them.</p></div></div>
+<div class="demo"><div><canvas id="dials" role="img" aria-label="Bars of a note before and after one block"></canvas></div><div>
+<div class="row"><button class="btn" data-act="0,0,0">Start of training</button><button class="btn" data-act="0.9,0.3,0.8">"Push right"</button><button class="btn" data-act="-0.7,-0.5,0.8">"Push up"</button></div>
+<div id="d1"></div><div id="d2"></div><div id="d3"></div><p class="small">A toy with 8 numbers, one value per dial, and a fixed stand-in for attention. The "push" settings are made up for illustration.</p></div></div>
+<h3>Nobody peeks at the future</h3>
+<p>One pass makes three guesses. A <dfn data-g="mask">causal mask</dfn> lets guess <i class="v">t</i> read only notes and actions up to <i class="v">t</i>. Pick a guess to see what it may read:</p>
+<div class="row" id="mask-b"><button class="btn" aria-pressed="false">Guess frame 2</button><button class="btn" aria-pressed="true">Guess frame 3</button><button class="btn" aria-pressed="false">Guess frame 4</button></div><div class="sees" id="mask"></div><p id="mask-say"></p>
+</section>
+
+<section class="band tint" id="planning" data-nav="Planning"><h2>Planning: rehearse 300 shots, play one</h2>
+<p>All networks are now frozen. Four things differ from training: there is no loss and no learning, <dfn data-g="dropout">dropout</dfn> is off, the predictor reads <b>its own guesses</b> instead of real notes (<dfn data-g="ar">autoregressive</dfn>), and only its <b>last</b> output is kept at each call.</p>
+<div id="plan"></div>
+<h3>Try it: run the search yourself</h3>
+<p>This is the real search method (<dfn data-g="cem">CEM</dfn>) on a pretend table. A plan is 5 pushes, so 10 numbers. Tap the cloth to move the target.</p>
+<div class="demo"><div class="cloth"><canvas id="table" role="img" aria-label="Interactive pool table for the plan search"></canvas></div><div>
+<div class="row"><button class="btn go" id="cem-1">One round</button><button class="btn" id="cem-10">10 rounds</button><button class="btn" id="cem-r">Start over</button></div><div id="cem-n"></div><div id="cem-k"></div><div class="read" id="cem-say" aria-live="polite"></div>
+<p class="small" style="margin-top:12px">Here the "predictor" is simple ball physics we wrote down. In the paper it is the trained network, and the distance is measured between notes, not positions.</p></div></div>
+</section>
+
+<section class="band" id="code" data-nav="The code"><h2>The code, drawn line by line</h2>
+<p>The official PyTorch code (<code>lucas-maes/le-wm</code>), in the order it runs, with what each line does. <i class="v">B</i> = 128 clips, <i class="v">T</i> = 4 frames, <i class="v">d</i> = 192 numbers. Blue edge: has trained weights. Grey: plain tensor operation. Pink: score.</p>
+<div id="codemap"></div></section>
+
+<section class="band tint" id="results" data-nav="Results"><h2>Best on two tasks, beaten on two</h2>
+<div class="two"><div><h3 style="margin-top:0">Pushing a block (Push-T), success %</h3><div id="r1"></div></div><div><h3 style="margin-top:0">3D cube (OGBench-Cube), success %</h3><div id="r2"></div></div>
+<div><h3 style="margin-top:0">Reaching with a two-joint arm (Reacher), success %</h3><div id="r3"></div></div><div><h3 style="margin-top:0">Crossing two rooms, success %</h3><div id="r4"></div></div></div>
+<div class="two" style="margin-top:26px"><div><p><b>Fast.</b> A full plan takes 0.98 s against 47 s for DINO-WM, because each image is 1 vector instead of roughly 200. Given equal compute, Push-T is 90 % against 13 %.</p><p><b>One knob, wide range.</b> Success on Push-T stays above 80 % for <i class="v">λ</i> from 0.01 to 0.2, peaks near 0.09 and drops sharply at 0.5.</p></div>
+<div><p><b>Where it loses.</b> In the simple two-room world it is the weakest trained method. The authors suggest the world has too little variety to fill a round 192-dimensional cloud. On the cube, DINO-WM's pretrained eyes help with the richer 3D images.</p><p><b>A detail that matters.</b> Without dropout in the predictor, Push-T falls from 96 % to 78 %.</p></div></div>
+<p class="small">Paper, Figures 3, 6 and 16 and Table 9.</p></section>
+
+<section class="band" id="quiz" data-nav="Test yourself"><h2>Test yourself</h2><div id="qz"></div></section>
+
+<section class="band tint" id="figures" data-nav="Full figures"><h2>The full figures</h2>
+<p>The complete drawings behind this page: every step, every size, the code map and the glossary.</p>
+<h3>Big picture</h3><div data-zoom="1"><img alt="Overview figure: training row and planning row" src="{{img:leworldmodel_overview.pdf}}"></div>
+<h3>Everything, step by step</h3><div data-zoom="1.6"><img alt="Detailed figure with every step of LeWorldModel" src="{{img:leworldmodel_detailed.pdf}}"></div></section>
+
+<section class="band" id="sources" data-nav="Symbols and sources"><h2>Symbols, and where paper and code differ</h2>
+<div class="two"><div><h3 style="margin-top:0">What the symbols mean</h3><table id="sym"></table></div>
+<div><h3 style="margin-top:0">Paper and code disagree here</h3><table id="diff"></table>
+<h3>Not checked</h3><p>The image encoder and the CEM solver live in two other packages (<code>stable_pretraining</code>, <code>stable_worldmodel</code>). Their code was not read; what is said about them comes from the paper and the config files.</p>
+<h3>Sources</h3><p>Maes, Le Lidec, Scieur, LeCun, Balestriero, <a href="https://arxiv.org/abs/2603.19312">LeWorldModel, arXiv 2603.19312</a>: Section 3, Appendices A, B, D, G. Code: <a href="https://github.com/lucas-maes/le-wm">github.com/lucas-maes/le-wm</a>. Sizes are the Push-T setting.</p></div></div></section>
+
+<script>
+{{KIT_JS}}
+</script>
+<script>{
+const {$,$$}=Kit,V=s=>`<i class="v">${s}</i>`,z=n=>V(`z<sub>${n}</sub>`),zh=n=>V(`ẑ<sub>${n}</sub>`),G=(k,w)=>`<dfn data-g="${k}">${w}</dfn>`;
+Kit.bar();
+Kit.glossary({
+jepa:{g:'The idea',t:'JEPA',d:'Joint-Embedding Predictive Architecture. Turn both the present and the future into short vectors with the same encoder, and predict the future vector, not the pixels.'},
+latent:{g:'The idea',t:'Vector (latent, embedding)',d:'A list of numbers that stands for something. Here 192 numbers stand for one image: the "note".'},
+encoder:{g:'The idea',t:'Encoder',d:'The network that turns an image into its vector. It writes the note.'},
+collapse:{g:'The idea',t:'Collapse',d:'The encoder gives (almost) the same vector for every image. Guessing is then trivial and the vectors say nothing.'},
+history:{g:'The idea',t:'History window',d:'How many past frames the predictor may read: 3 on Push-T. While planning it slides along, always keeping the newest 3 vectors.'},
+block:{g:'The idea',t:'Action block',d:'The 5 small actions the robot took between two kept frames, joined into one list. On Push-T: 5 × 2 = 10 numbers.'},
+zhat:{g:'The idea',t:'ẑ ("z hat")',d:'A guessed vector. The hat always means "guess"; plain z is the encoder\'s vector of a real image.'},
+vit:{g:'Network pieces',t:'ViT (Vision Transformer)',d:'A network that cuts an image into tiles and lets the tiles exchange information through attention.'},
+cls:{g:'Network pieces',t:'[CLS] token',d:'One extra learned vector added beside the tiles. It gathers information from all of them and is used as the summary of the whole image.'},
+attention:{g:'Network pieces',t:'Attention',d:'Each position scores how relevant every allowed position is, turns the scores into weights that add to 1, and takes the weighted mix.'},
+mask:{g:'Network pieces',t:'Causal mask',d:'A rule inside attention: position t may look at positions 1 to t and never at later ones.'},
+mlp:{g:'Network pieces',t:'MLP',d:'A small plain network: multiply by a learned matrix, bend the result (GELU or SiLU), multiply by another matrix.'},
+block6:{g:'Network pieces',t:'Transformer block',d:'One layer of the predictor: attention (look at other positions), then an MLP (think about what was read). There are 6, each with its own weights.'},
+adaln:{g:'Network pieces',t:'AdaLN-zero',d:'Adaptive LayerNorm. Bring the numbers to a standard scale, then stretch and move them by amounts computed from the action, then gate the result. "Zero": those amounts start at 0.'},
+layernorm:{g:'Network pieces',t:'LayerNorm',d:'Rescales the numbers inside one vector to average 0 and spread 1.'},
+batchnorm:{g:'Network pieces',t:'BatchNorm',d:'Rescales each number across the whole batch to average 0 and spread 1, so different images can keep different vectors.'},
+residual:{g:'Network pieces',t:'Residual (skip) connection',d:'Add the input of a block back to its output, so a block only has to learn a change.'},
+dropout:{g:'Training',t:'Dropout',d:'During training, randomly zero some numbers (10 % here) so the network does not lean on any single one. Off when the model is used.'},
+tf:{g:'Training',t:'Teacher forcing',d:'During training, every guess starts from real vectors, never from earlier guesses.'},
+mse:{g:'Training',t:'Mean squared error',d:'Subtract, square, average. One number for how wrong the guesses are.'},
+ema:{g:'Training',t:'EMA target network',d:'A second encoder whose weights slowly trail the first one. Many methods use it for targets. LeWorldModel does not.'},
+sg:{g:'Training',t:'Stop-gradient (detach)',d:'Treat a value as a fixed number so learning does not flow back through it. LeWorldModel does not use it in training.'},
+grad:{g:'Training',t:'Gradient',d:'For each weight, which way and how strongly to nudge it to lower the loss.'},
+sigreg:{g:'SIGReg',t:'SIGReg',d:'Sketched Isotropic Gaussian Regularizer. Look at the batch of vectors from many random directions and punish any shadow that is not a standard bell curve.'},
+lambda:{g:'SIGReg',t:'λ (lambda)',d:'How much SIGReg counts against the prediction loss. 0.1 in the paper, 0.09 in the released config.'},
+gauss:{g:'SIGReg',t:'Standard round Gaussian',d:'A bell-shaped cloud centred at 0, equally wide (spread 1) in every direction.'},
+ep:{g:'SIGReg',t:'Epps–Pulley test',d:'Measures how far a set of numbers is from a bell curve by comparing their characteristic functions: an average of cosines and sines that pins down a distribution like a fingerprint.'},
+cw:{g:'SIGReg',t:'Cramér–Wold theorem',d:'If every one-directional shadow of two clouds matches, the clouds themselves match. This is why checking shadows is enough.'},
+ar:{g:'Planning',t:'Autoregressive',d:'Feed each guess back in as the next input, again and again.'},
+cem:{g:'Planning',t:'CEM (Cross-Entropy Method)',d:'Draw many random plans, keep the best few, aim the next draws around them, repeat.'},
+elite:{g:'Planning',t:'Elites',d:'The best plans of a round: the 30 cheapest out of 300.'},
+mpc:{g:'Planning',t:'MPC (Model Predictive Control)',d:'Plan, act, look again, plan again. It keeps errors from piling up.'},
+frozen:{g:'Planning',t:'Frozen',d:'The weights no longer change.'}});
+
+$('#who').innerHTML=[['Looking at the table','One camera image, about 150,000 numbers'],['The short note','The vector '+V('z')+', 192 numbers, written by the encoder'],['A shot','An action block '+V('a')+': the robot\'s 5 small moves between two images'],['Saying what the next note will be','The predictor\'s guess '+V('ẑ')],['Looking again and writing the real next note','The target: the next image through the same encoder'],['Writing "a table" on every page','Collapse: one vector for every image'],['The coach\'s rule: notes must tell tables apart','SIGReg: the batch of vectors must form a round, spread-out cloud'],['Rehearsing 300 shots before playing','CEM search with the trained predictor']].map(([a,b])=>`<div class="maprow"><span>${a}</span><span>→</span><span>${b}</span></div>`).join('');
+
+/* ---------- module map ---------- */
+Kit.modules('#map',[
+{name:'The world model',job:'Say what the next image\'s note will be, given the recent images and what the robot did.',taught:'The real next image, put through the same encoder. A pink score compares guess and answer, and one learning step adjusts every blue part together.',takes:'4 images in a row and the action blocks between them.',gives:'Three guessed notes, for images 2, 3 and 4. Only the two scores at the end are used for learning.',parts:[
+ {name:'Encoder',job:'what is in this image? Runs once per image, with the same weights.',parts:[
+  {name:'Image transformer (ViT-Tiny)',role:'learn',uses:['o'],makes:[],takes:'one image, cut into 256 tiles.',gives:'one summary of the whole image. <span class="sym">([CLS] token, 192)</span>',why:'turns pixels into meaning. Nothing teaches it directly; it learns through both scores.',steps:'Training step 2'},
+  {name:'Projector',role:'learn',uses:[],makes:['z'],takes:'the summary.',gives:'the note, 192 numbers. <span class="sym">(z)</span>',why:`the transformer ends in a ${G('layernorm','LayerNorm')}, which fixes each vector's size and would fight the round cloud. This small network with ${G('batchnorm','BatchNorm')} undoes that.`,steps:'Training step 3'}]},
+ {name:'Action embedder',role:'learn',side:true,uses:['a'],makes:['c'],takes:'one action block, 10 numbers.',gives:'the action in the predictor\'s language, 192 numbers. <span class="sym">(c)</span>',why:'raw joystick values are too crude to set 192 × 6 dials in every block.',steps:'Training steps 5 and 6'},
+ {name:'Predictor',job:'what will the next note be? One pass gives three guesses.',parts:[
+  {name:'Time stamps',role:'learn',uses:['z'],makes:[],takes:'three notes.',gives:'the same notes, each marked with its place in the clip.',why:'attention alone cannot tell which note came first.',steps:'Training step 7'},
+  {name:'6 action-dialled blocks',role:'learn',uses:['c'],makes:[],takes:'the marked notes, and the embedded actions from outside the chain.',gives:'updated notes that now lean towards the future.',why:'attention reads the past; the action\'s dials decide what each block does to the note.',steps:'Training step 7, and Inside the predictor'},
+  {name:'Prediction projector',role:'learn',uses:[],makes:['zhat'],takes:'the updated notes.',gives:'three guessed notes. <span class="sym">(ẑ₂ ẑ₃ ẑ₄)</span>',why:'brings the result into the same space as the real notes, so the two can be compared.',steps:'Training step 8'}]},
+ {name:'Scores',job:'the only teachers. Their weighted sum is what learning lowers.',parts:[
+  {name:'Prediction score',role:'loss',uses:['zhat','z'],makes:[],takes:'guessed notes and the real ones.',gives:'one number: how wrong the guesses are.',why:'it teaches the predictor to guess and the encoder to write predictable notes. Alone, it invites collapse.',steps:'Training steps 9 and 10'},
+  {name:'SIGReg score',side:true,role:'loss',uses:['z'],makes:[],takes:'all real notes of the batch.',gives:'one number: how far the cloud is from round and spread out.',why:'blocks the cheat of writing the same note every time.',steps:'Training step 11'}]}]},
+{name:'The planner',kind:'search',job:'Find 5 action blocks whose imagined ending looks like the goal.',taught:'Nothing. It is a fixed search that calls the frozen world model.',takes:'the image now and a picture of the goal.',gives:'5 action blocks (25 small moves) for the robot. Then it looks again and replans.',parts:[
+ {name:'Encode both pictures',role:'learn',uses:['o'],makes:['z'],takes:'image now, goal image.',gives:'a note for each.',why:'the search happens between notes. Frozen, same encoder as above.',steps:'Planning steps 1 and 2'},
+ {name:'Draw plans',role:'fixed',uses:[],makes:['a'],takes:'the current best guess at a plan and how unsure we are.',gives:'300 random plans around it.',why:'candidates to try out in imagination.',steps:'Planning step 3'},
+ {name:'Imagine',role:'learn',uses:['z','a','zhat'],makes:['zhat'],takes:'the note now and one plan. After the first call, its own guesses.',gives:'the note at the end of that plan.',why:'this is the rehearsal. It is the whole reason for training the model.',steps:'Planning step 4'},
+ {name:'Score the ending',role:'loss',uses:['zhat','z'],makes:[],takes:'the imagined last note and the goal\'s note.',gives:'one cost per plan.',why:'says which rehearsals ended well. Nothing learns from it.',steps:'Planning step 5'},
+ {name:'Keep the best 30',role:'fixed',uses:['a'],makes:[],takes:'300 plans and their costs.',gives:'a better centre and a smaller spread for the next draw.',why:'moves the guessing towards what worked.',steps:'Planning step 6'}]}],
+{o:'Images',z:'Real notes z',a:'Action blocks',c:'Embedded actions c',zhat:'Guessed notes ẑ'});
+
+/* ---------- training stepper ---------- */
+{const X=[130,370,610,850],N=[],E=[];
+X.forEach((x,i)=>{const t=i+1,u='₁₂₃₄'[i],nx='₂₃₄'[i];
+ N.push({id:'o'+t,x:x-45,y:34,w:104,role:'data',t:'image '+t,at:1},{id:'e'+t,x:x-45,y:106,w:104,role:'learn',t:'Encoder',at:2},{id:'p'+t,x:x-45,y:174,w:104,role:'learn',t:'Projector',at:3},{id:'z'+t,x:x-45,y:242,w:104,h:40,role:'data',t:'note z'+u,at:4});
+ E.push({a:'o'+t,b:'e'+t},{a:'e'+t,b:'p'+t},{a:'p'+t,b:'z'+t});
+ N.push({id:'a'+t,x:x+68,y:106,w:102,role:i<3?'data':'unused',t:'action '+t,s:i<3?'':'not used',h:i<3?44:50,at:5});
+ if(i<3){N.push({id:'m'+t,x:x+68,y:174,w:102,role:'learn',t:'Embedder',at:6},{id:'c'+t,x:x+68,y:242,w:102,h:40,role:'data',t:'dials c'+u,at:6},{id:'q'+t,x:x-45,y:410,w:124,role:'learn',t:'Pred. projector',fs:15,at:8},{id:'h'+t,x:x-45,y:480,w:104,h:40,role:'data',t:'guess ẑ'+nx,at:8},{id:'k'+t,x:x+68,y:480,w:102,h:40,role:'copy',t:'real z'+nx,at:9},{id:'d'+t,x:x+10,y:552,w:190,role:'loss',t:`(ẑ${nx} − z${nx})²`,at:9});
+  E.push({a:'a'+t,b:'m'+t},{a:'m'+t,b:'c'+t},{a:'z'+t,b:'P',to:'t:'+(x-45-370),at:7},{a:'c'+t,b:'P',to:'t:'+(x+68-370),at:7},{a:'P',b:'q'+t,from:'b:'+(x-45-370),at:8},{a:'q'+t,b:'h'+t},{a:'h'+t,b:'d'+t,to:'t:-55',at:9},{a:'k'+t,b:'d'+t,to:'t:58',at:9},{a:'d'+t,b:'L',to:'t:'+(x+10-370),at:10})}});
+N.push({id:'P',x:370,y:326,w:700,h:70,role:'learn',t:'Predictor: 6 blocks, three guesses in one pass',s:'guess t may read notes and actions 1 to t, never later ones',at:7},{id:'L',x:370,y:626,w:670,role:'loss',t:'Prediction loss: average over guesses, numbers and clips',at:10},
+ {id:'Z',x:870,y:326,w:210,h:62,role:'copy',t:'all real notes',s:'frames 1 to 4, 128 clips',at:11},{id:'S1',x:870,y:410,w:210,h:52,role:'loss',t:'1024 shadows',s:'random directions',at:11},{id:'S2',x:870,y:484,w:210,h:52,role:'loss',t:'bell curve?',s:'17 checks per shadow',at:11},{id:'S3',x:870,y:626,w:210,h:44,role:'loss',t:'SIGReg: average',at:11},
+ {id:'T',x:500,y:700,w:560,role:'loss',t:'total = prediction loss + λ · SIGReg, λ = 0.1',at:12});
+E.push({a:'Z',b:'S1'},{a:'S1',b:'S2'},{a:'S2',b:'S3'},{a:'L',b:'T',to:'t:-130'},{a:'S3',b:'T',to:'r',from:'b',via:[[870,700]]});
+Kit.stepper('#train',{w:1000,h:736,minw:800,label:'Training, drawn for one clip of four images',nodes:N,edges:E,steps:[
+{t:'Take a clip',plain:'Four images in a row from one recording, plus what the robot did between them.',story:'Four looks at the table, with a shot between each.',spec:`224 × 224 RGB, kept every 5 environment steps. 128 clips at once; everything below runs on all of them in parallel.`},
+{t:'Encode each image',plain:`Cut the image into tiles, let the tiles share information, and keep one ${G('cls','summary vector')}.`,story:'Look at the table properly, once per page.',spec:`${G('vit','ViT-Tiny')}: 256 tiles of 14 × 14 pixels, 12 layers, 3 heads, width 192, about 5M weights. Same weights for all four images.`},
+{t:'Project the summary',plain:'A small network reshapes the summary so that a round cloud is possible.',story:'Rewrite the note in the agreed format.',spec:`Linear 192 → 2048, ${G('batchnorm','BatchNorm')}, GELU, Linear 2048 → 192.`},
+{t:'Now each image is 192 numbers',plain:'This is the only thing the rest of the model sees. The pixels are gone.',story:'Four short notes in the notebook.',spec:`${z('1')} to ${z('4')}, tensor shape (B, T, d) = (128, 4, 192).`},
+{t:'Bring in the actions',plain:'What the robot did between one image and the next. The fourth action leads past the end of the clip, so it is never used.',story:'Which shot was played between two looks.',spec:`One block = 5 small actions × 2 numbers = 10 on Push-T. The code embeds action 4, then drops it.`},
+{t:'Embed the actions',plain:'Turn 10 raw numbers into a 192-number version the predictor can use to set its dials.',story:'Translate "soft, slightly left" into the notebook\'s language.',spec:`A 1-wide Conv1d (the same linear map at every step), then Linear 10 → 768, SiLU, Linear 768 → 192.`},
+{t:'Predict',plain:'One pass makes three guesses at once. Each guess reads only its own past, and its action steers every block.',story:'Read the notes so far, think of the shot, imagine the next page.',spec:`6 blocks, 16 heads, 10 % ${G('dropout','dropout')}, about 10M weights, learned position vectors, ${G('mask','causal mask')}, actions through ${G('adaln','AdaLN-zero')}.`},
+{t:'Write down the guesses',plain:'A second small network puts the result into the same space as real notes.',story:'The imagined next pages.',spec:`Same design as the step 3 projector, with its own weights. Gives ${zh('2')}, ${zh('3')}, ${zh('4')}.`},
+{t:'Compare with what really happened',plain:'Dashed boxes are copies of the real notes from step 4. Subtract and square.',story:'Look again, write the true note, and lay it beside the imagined one.',spec:`${G('tf','Teacher forcing')}: every guess started from real notes. Targets are not frozen: no ${G('sg','stop-gradient')}, no ${G('ema','EMA copy')}.`},
+{t:'One number for "how wrong"',plain:'Average every squared difference.',story:'The average miss over the whole evening.',spec:`Mean over 3 guesses × 192 numbers × 128 clips.`},
+{t:'Check that the notes are not all the same',plain:'Shine a light on the cloud of notes from 1024 random directions. Every shadow should look like a standard bell curve.',story:'The coach flips through the notebook: do different tables get different notes?',spec:`Each frame position separately: 128 notes, 1024 random unit directions, ${G('ep','Epps–Pulley test')} at 17 points on [0, 3], averaged. Shadows are enough by the ${G('cw','Cramér–Wold theorem')}.`},
+{t:'Add up and learn',plain:'Guess well, but keep the notes spread out. One learning step adjusts every blue box together.',story:'Improve the guessing and the note-taking at the same time.',spec:`${G('grad','Gradients')} reach every blue part, also through the real targets. AdamW, learning rate 5e-5, weight decay 1e-3, gradients clipped at 1.`,hot:['T','L','S3']}]})}
+
+/* ---------- planning stepper ---------- */
+{const N=[{id:'o',x:80,y:50,role:'data',t:'image now',at:1},{id:'e1',x:230,y:50,role:'learn',t:'Encoder',at:1},{id:'z1',x:375,y:50,role:'data',t:'note z₁',at:1},{id:'g',x:590,y:50,role:'data',t:'goal image',at:2},{id:'e2',x:740,y:50,role:'learn',t:'Encoder',at:2},{id:'zg',x:890,y:50,role:'data',t:'goal note',at:2},{id:'S',x:500,y:138,w:780,role:'fixed',t:'draw 300 random plans around the current best guess',at:3},{id:'r0',x:55,y:292,w:62,role:'copy',t:'z₁',at:4}],E=[{a:'o',b:'e1'},{a:'e1',b:'z1'},{a:'g',b:'e2'},{a:'e2',b:'zg'}];
+for(let k=1;k<=5;k++){const x=140+(k-1)*170,u='₁₂₃₄₅₆';N.push({id:'a'+k,x,y:214,w:62,h:36,role:'data',t:'a'+u[k-1],at:3},{id:'P'+k,x,y:292,w:50,role:'learn',t:'P',at:4},{id:'r'+k,x:x+85,y:292,w:62,role:'data',t:'ẑ'+u[k],at:4});E.push({a:'S',b:'a'+k,from:'b:'+(x-500),at:3},{a:'a'+k,b:'P'+k,at:4},{a:'r'+(k-1),b:'P'+k},{a:'P'+k,b:'r'+k})}
+N.push({id:'zc',x:560,y:384,w:130,role:'copy',t:'goal note',at:5},{id:'C',x:830,y:384,w:270,role:'loss',t:'distance to the goal note',at:5},{id:'K',x:480,y:470,w:400,h:56,role:'fixed',t:'keep the best 30 of 300',s:'new centre = their mean, new spread = theirs',at:6},{id:'A',x:480,y:564,w:400,h:56,role:'data',t:'play the final centre plan',s:'5 blocks = 25 small moves',at:7});
+E.push({a:'r5',b:'C',to:'t:75',at:5},{a:'zc',b:'C'},{a:'C',b:'K',from:'b',to:'r',via:[[830,470]]},{a:'K',b:'S',from:'l',to:'l',via:[[12,470],[12,138]],loop:1,t:'30 rounds',tx:150,ty:462,at:6},{a:'K',b:'A'},{a:'A',b:'o',from:'r',to:'t',via:[[985,564],[985,12],[80,12]],loop:1,t:'look again',tx:830,ty:556,at:7});
+Kit.stepper('#plan',{w:1000,h:606,minw:800,label:'Planning with the frozen model',nodes:N,edges:E,steps:[
+{t:'Write a note about now',plain:'The same encoder and projector as in training, now frozen.',story:'Look at the table and write the note.',spec:`${z('1')}, 192 numbers. In the released test setup the search starts from one image.`},
+{t:'Write a note about the goal',plain:'A photo of what success looks like gets its own note.',story:'Write the note you wish were true.',spec:`Goal note = encoder of the goal image. It never changes during the search.`},
+{t:'Draw 300 random plans',plain:'In the first round there is no idea at all, so the guesses are centred on zero.',story:'Think of 300 ways to play the next five shots.',spec:`Plan = 5 blocks × 10 numbers = 50. Start: centre 0, spread 1 for every number.`},
+{t:'Imagine each plan to its end',plain:'P is the predictor. It guesses one note, then reads its own guess to make the next. All 300 plans run in parallel.',story:'Play every sequence in your head, page after page.',spec:`${G('ar','Autoregressive')}. Each call reads at most the last 3 notes and keeps only its last output. Training always gave it real notes; here errors can pile up.`},
+{t:'Score only the ending',plain:'How far is the imagined last note from the goal note?',story:'Which rehearsals end with the page you wanted?',spec:`Squared difference summed over 192 numbers. The path on the way is not scored.`},
+{t:'Aim better and repeat',plain:'Average the 30 best plans and draw the next 300 around them, closer together.',story:'Rehearse again, but only near the shots that worked.',spec:`300 plans, 30 ${G('elite','elites')}, 30 rounds on Push-T and 10 in the other tasks.`},
+{t:'Play it, look again',plain:'The robot carries out the final plan, takes a new picture, and starts over.',story:'Play the shot for real. The table will not be exactly as imagined, so look again.',spec:`${G('mpc','MPC')}. The released config plays all 5 blocks before replanning.`}]})}
+
+/* ---------- code map ---------- */
+const L='learn',F='fixed',R='loss';
+Kit.code('#codemap',[
+{sig:'lejepa_forward(self, batch, stage, cfg)',file:'train.py',open:1,is:'One whole training step. Everything else is called from here.',lines:[
+ {c:'batch["action"] = torch.nan_to_num(batch["action"], 0.0)',say:'missing actions at the edge of a recording become 0',role:F},
+ {c:'output = self.model.encode(batch)\nemb = output["emb"]; act_emb = output["act_emb"]',say:'images become notes, actions become dial settings',shape:'both (128, 4, 192)',role:L},
+ {c:'ctx_emb = emb[:, :ctx_len]\nctx_act = act_emb[:, :ctx_len]',say:'the first 3 notes and 3 actions are the input',shape:'(128, 3, 192)',role:F},
+ {c:'tgt_emb = emb[:, n_preds:]   # label',say:'notes 2 to 4 are the answers: the same list, shifted by one',shape:'(128, 3, 192)',role:F},
+ {c:'pred_emb = self.model.predict(ctx_emb, ctx_act)',say:'three guesses in one pass',shape:'(128, 3, 192)',role:L},
+ {c:'pred_loss = (pred_emb - tgt_emb).pow(2).mean()',say:'average squared miss. There is no .detach() on the target, so it also learns',role:R},
+ {c:'sigreg_loss = self.sigreg(emb.transpose(0, 1))',say:'all 4 notes, with frame position moved to the front so each position is tested alone',shape:'(4, 128, 192) → one number',role:R},
+ {c:'loss = pred_loss + lambd * sigreg_loss',say:'the total. The training library then runs backward and the AdamW update',role:R}]},
+{sig:'JEPA.encode(info) → emb, act_emb',file:'jepa.py',is:'Pictures and actions in, vectors out.',lines:[
+ {c:'rearrange(pixels, "b t ... -> (b t) ...")',say:'treat 128 clips of 4 images as one pile of 512 images',shape:'(512, 3, 224, 224)',role:F},
+ {c:'output = self.encoder(pixels, interpolate_pos_encoding=True)\npixels_emb = output.last_hidden_state[:, 0]',say:'run the image transformer and keep only token 0, the [CLS] summary',shape:'(512, 192)',role:L},
+ {c:'emb = self.projector(pixels_emb)',say:'the small projector network (MLP class below)',shape:'(512, 192) → back to (128, 4, 192)',role:L},
+ {c:'info["act_emb"] = self.action_encoder(info["action"])',say:'the Embedder class below',shape:'(128, 4, 10) → (128, 4, 192)',role:L}]},
+{sig:'MLP.forward(x) → x',file:'module.py',is:'The projector, and again (with its own weights) the prediction projector.',lines:[
+ {c:'nn.Linear(192, 2048)',say:'spread 192 numbers over 2048',role:L},{c:'nn.BatchNorm1d(2048)',say:'each number: average 0, spread 1 across the batch',role:L},{c:'nn.GELU()',say:'a smooth bend, so the network is not just one straight-line map',role:F},{c:'nn.Linear(2048, 192)',say:'back to 192',role:L}]},
+{sig:'Embedder.forward(x) → x',file:'module.py',is:'The action embedder.',lines:[
+ {c:'self.patch_embed = nn.Conv1d(10, 10, kernel_size=1)',say:'width-1 convolution: the same small matrix applied to each action block, with no mixing over time',role:L},
+ {c:'nn.Linear(10, 4*192) → nn.SiLU() → nn.Linear(4*192, 192)',say:'grow, bend, shrink to the predictor\'s width',shape:'(B, T, 10) → (B, T, 192)',role:L}]},
+{sig:'ARPredictor.forward(x, c) → x',file:'module.py',is:'The predictor: x = notes, c = embedded actions.',lines:[
+ {c:'x = x + self.pos_embedding[:, :T]',say:'add a learned "you are first / second / third" vector',shape:'nn.Parameter (1, 3, 192)',role:L},
+ {c:'x = self.dropout(x)',say:'set to 0 % here, so it does nothing',role:F},
+ {c:'for block in self.layers: x = block(x, c)',say:'6 ConditionalBlocks in a row. The same action enters every one',role:L},
+ {c:'x = self.norm(x)',say:'a final LayerNorm. The input and output linear maps are nn.Identity because all widths are 192',role:L},
+ {c:'preds = self.pred_proj(preds)   # in JEPA.predict',say:'the prediction projector, outside the transformer',role:L}]},
+{sig:'ConditionalBlock.forward(x, c) → x',file:'module.py',open:1,is:'One block. The paper calls this AdaLN-zero, but it is not one PyTorch module: it is a LayerNorm without weights, a SiLU, a Linear and a few tensor operations.',lines:[
+ {c:'adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(192, 6*192))\nnn.init.constant_(weight, 0); nn.init.constant_(bias, 0)',say:'action → 6 dials for each of the 192 numbers. Starts at exactly 0',role:L},
+ {c:'shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp =\n    adaLN_modulation(c).chunk(6, dim=-1)',say:'cut the result into the six dials: three for attention, three for the MLP',shape:'6 × (B, T, 192)',role:F},
+ {c:'self.norm1 = nn.LayerNorm(192, elementwise_affine=False)',say:'bring the note to average 0, spread 1. It has no weights: the action supplies them',role:F},
+ {c:'modulate(x, shift, scale): x * (1 + scale) + shift',say:'stretch and move each number. With dials at 0 this changes nothing',role:F},
+ {c:'x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))',say:'look at the past, let the gate decide how much to keep, add it to the original note',role:L},
+ {c:'x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))',say:'the same again around the MLP',role:L}]},
+{sig:'Attention.forward(x, causal=True) → x',file:'module.py',is:'Where positions read each other.',lines:[
+ {c:'x = self.norm(x)',say:'a second LayerNorm, this one with weights',role:L},
+ {c:'q, k, v = self.to_qkv(x).chunk(3, dim=-1)',say:'three versions of each note: what I look for, what I offer, what I pass on',shape:'nn.Linear(192, 3·1024, no bias), then 16 heads of 64',role:L},
+ {c:'F.scaled_dot_product_attention(q, k, v, dropout_p=drop,\n                               is_causal=causal)',say:'score, mask the future, mix. is_causal=True is the whole causal mask',role:F},
+ {c:'nn.Linear(1024, 192), nn.Dropout(0.1)',say:'merge the 16 heads back into one note',role:L}]},
+{sig:'FeedForward.forward(x) → x',file:'module.py',is:'The MLP of each block.',lines:[{c:'nn.LayerNorm(192) → nn.Linear(192, 2048) → nn.GELU() → nn.Dropout(0.1)\n→ nn.Linear(2048, 192) → nn.Dropout(0.1)',say:'each position thinks alone about what attention brought in',role:L}]},
+{sig:'SIGReg.forward(proj) → one number',file:'module.py',is:'The anti-collapse score. No trained weights.',lines:[
+ {c:'A = torch.randn(192, 1024); A = A.div_(A.norm(p=2, dim=0))',say:'1024 fresh random directions, each of length 1',role:F},
+ {c:'x_t = (proj @ A).unsqueeze(-1) * self.t',say:'the shadows, multiplied by the 17 checkpoints',shape:'(4, 128, 1024, 17)',role:F},
+ {c:'err = (x_t.cos().mean(-3) - self.phi).square() + x_t.sin().mean(-3).square()',say:'fingerprint of each shadow minus the bell curve\'s fingerprint e^(−t²/2)',shape:'average over the 128 clips',role:R},
+ {c:'statistic = (err @ self.weights) * proj.size(-2)',say:'add up the 17 checks (trapezoid rule × e^(−t²/2)), times the batch size',role:R},
+ {c:'return statistic.mean()',say:'average over directions and frame positions',role:R}]},
+{sig:'JEPA.rollout(info, action_sequence, history_size=3)',file:'jepa.py',is:'Imagining, used only when planning.',lines:[
+ {c:'emb = _init["emb"].unsqueeze(1).expand(B, S, -1, -1)',say:'encode the present once and share it among all 300 plans',role:L},
+ {c:'for t in range(n_steps):\n    pred = self.predict(emb[:, -3:], act_emb[:, -3:])[:, -1:]',say:'read the newest 3 notes, keep only the last guess',shape:'(300, 1, 192)',role:L},
+ {c:'    emb = torch.cat([emb, pred], dim=1)',say:'write the guess into the notebook: the next round will read it',role:F},
+ {c:'    act = torch.cat([act, next_act], dim=1)',say:'add the plan\'s next action block',role:F},
+ {c:'pred = self.predict(emb[:, -3:], act_emb[:, -3:])[:, -1:]',say:'one last guess after the loop, for the final action',role:L}]},
+{sig:'JEPA.criterion(info) → cost per plan',file:'jepa.py',is:'How good was the ending?',lines:[{c:'F.mse_loss(pred_emb[..., -1:, :], goal_emb[..., -1:, :].detach(),\n           reduction="none").sum(...)',say:'squared distance between the last imagined note and the goal note. This .detach() is only for planning',shape:'(B, 300)',role:R}]},
+{sig:'vit_hf(size="tiny", patch_size=14, pretrained=False)',unread:1,is:'The image transformer. Not checked: defined in the stable_pretraining package.'},
+{sig:'CEMSolver(num_samples=300, n_steps=30, topk=30)',unread:1,is:'The search loop. Not checked: defined in the stable_worldmodel package.'}]);
+
+Kit.bars('#r1',[['LeWorldModel',96,1],['PLDM',78],['GCBC',75],['DINO-WM',74],['GCIVL',33],['GCIQL',20],['Random',2]]);
+Kit.bars('#r2',[['DINO-WM',86],['GCBC',84],['LeWorldModel',74,1],['PLDM',65],['GCIQL',64],['GCIVL',56],['Random',48]]);
+Kit.bars('#r3',[['LeWorldModel',86,1],['DINO-WM',79],['PLDM',78],['Random',10]]);
+Kit.bars('#r4',[['DINO-WM',100],['GCBC',100],['PLDM',97],['LeWorldModel',87,1],['Random',0]]);
+
+Kit.quiz('#qz',[
+{q:'The prediction loss falls to exactly 0 in the first minute. What most likely happened?',o:['The model learned the physics very fast','The encoder writes the same vector for every image','The learning rate is too low'],a:1,why:['Real worlds have noise, so a perfect score is suspicious.','That is collapse. Guessing is trivial when every note is the same. Check the SIGReg score: it will be large.','A low learning rate would leave the loss high.']},
+{q:'Where does the right answer for a guess come from?',o:['A human label','A frozen copy of the encoder','The same encoder, applied to the real next image'],a:2,why:['There are no labels anywhere in this method.','Other methods do that (EMA). LeWorldModel does not.','Yes, and learning flows through it too. That is why something must prevent collapse.']},
+{q:'At the very start of training, what does the action do to the predictor\'s output?',o:['Nothing: all gates are 0','It is added to the note','It picks which block to use'],a:0,why:['Every block passes the note through unchanged until the dials move away from 0.','The action is never added to the note; it only sets dials.','All 6 blocks always run.']},
+{q:'What does the predictor read while planning that it never read in training?',o:['The goal image','Its own earlier guesses','Future frames'],a:1,why:['The goal enters only in the final distance, not in the predictor.','In training it always started from real notes. This is why long plans can drift, and why the robot looks again after each plan.','It never sees later frames, in training or planning.']},
+{q:'SIGReg looks at 1024 one-directional shadows. Why is that enough to judge a 192-dimensional cloud?',o:['If all shadows match a bell curve, the whole cloud does','Most of the 192 numbers are unused','It is only a rough guess with no reason behind it'],a:0,why:['That is the Cramér–Wold theorem. With 1024 directions it is a sample of "all shadows", redrawn at every step.','Performance drops when the vector gets shorter than about 184, so they are used.','There is a theorem behind it; sampling the directions is the approximation.']}]);
+
+$('#sym').innerHTML=[[z('t'),'the note: 192 numbers for the image at time t'],[zh('t'),'a guessed note'],[V('a<sub>t</sub>'),'action block between images t and t+1, 10 numbers'],[V('c<sub>t</sub>'),'that action after the embedder, 192 numbers'],[V('λ'),'weight of SIGReg, 0.1'],[V('B, T, d'),'128 clips, 4 frames, 192 numbers'],[V('H'),'plan length, 5 blocks']].map(([a,b])=>`<tr><td>${a}</td><td>${b}</td></tr>`).join('');
+$('#diff').innerHTML='<tr><th>Topic</th><th>Paper</th><th>Code</th></tr>'+[['Weight λ','0.1','0.09'],['Projector','"1-layer MLP"','two linear layers with 2048 in between'],['SIGReg checkpoints','[0.2, 4]','17 points on [0, 3]'],['Predictor input','all frames in the pseudo-code','only the first 3 of 4']].map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('');
+Kit.zoom();
+
+/* ---------- live miniature JEPA ---------- */
+const gauss=Kit.gauss,W0=2.9;
+function mini(){ // x = (ball, ball, glare, glare); note z = W x; guess = A z + B a; loss = mean|guess - z'|^2 + lam * SIGReg
+  const T=Array.from({length:17},(_,i)=>i*3/16),phi=T.map(t=>Math.exp(-t*t/2)),wt=T.map((t,i)=>phi[i]*(i%16?2:1)*3/16),n=128,c=Math.cos(.35),s=Math.sin(.35),mat=(k,v)=>Array.from({length:k},()=>v*gauss());
+  let P,m,v,it;const world=()=>{const x=mat(4,1),a=mat(2,1);return{x,a,y:[.8*(c*x[0]-s*x[1])+.5*a[0]+.2*gauss(),.8*(s*x[0]+c*x[1])+.5*a[1]+.2*gauss(),gauss(),gauss()]}};
+  const enc=x=>[0,1].map(i=>P[i*4]*x[0]+P[i*4+1]*x[1]+P[i*4+2]*x[2]+P[i*4+3]*x[3]);
+  const reset=()=>{P=[...mat(8,.45),...mat(4,.3),...mat(4,.3)];m=P.map(()=>0);v=P.map(()=>0);it=0};
+  const shadow=(Z,d)=>{const h=Z.map(q=>q[0]*d[0]+q[1]*d[1]),g=h.map(()=>0);let stat=0;T.forEach((t,k)=>{let C=0,S=0;for(const q of h){C+=Math.cos(t*q);S+=Math.sin(t*q)}C/=n;S/=n;const e=C-phi[k];stat+=wt[k]*(e*e+S*S)*n;h.forEach((q,j)=>g[j]+=2*wt[k]*t*(S*Math.cos(t*q)-e*Math.sin(t*q)))});return{stat,g}};
+  function step(lam,lr=.012){const D=Array.from({length:n},world),Z=D.map(b=>enc(b.x)),Y=D.map(b=>enc(b.y)),G=P.map(()=>0);let pred=0,sig=0;
+    D.forEach((b,j)=>{for(const i of[0,1]){const e=P[8+i*2]*Z[j][0]+P[9+i*2]*Z[j][1]+P[12+i*2]*b.a[0]+P[13+i*2]*b.a[1]-Y[j][i],q=e/n;pred+=e*e/(2*n);for(const k of[0,1]){G[8+i*2+k]+=q*Z[j][k];G[12+i*2+k]+=q*b.a[k];for(let d=0;d<4;d++)G[k*4+d]+=q*P[8+i*2+k]*b.x[d]}for(let d=0;d<4;d++)G[i*4+d]-=q*b.y[d]}});
+    for(let r=0;r<16;r++){const th=Math.PI*Math.random(),u=[Math.cos(th),Math.sin(th)];for(const [Q,key] of[[Z,'x'],[Y,'y']]){const{stat,g}=shadow(Q,u);sig+=stat/32;if(lam)g.forEach((gj,j)=>{for(const i of[0,1])for(let d=0;d<4;d++)G[i*4+d]+=lam*gj*u[i]*D[j][key][d]/32})}}
+    it++;P=P.map((p,i)=>{m[i]=.9*m[i]+.1*G[i];v[i]=.99*v[i]+.01*G[i]**2;return p-lr*(m[i]/(1-.9**it))/(Math.sqrt(v[i]/(1-.99**it))+1e-8)});return{pred,sig,it}}
+  const about=()=>{let b=0,g=0;for(const i of[0,1]){b+=P[i*4]**2+P[i*4+1]**2;g+=P[i*4+2]**2+P[i*4+3]**2}return{ball:b/(b+g),size:Math.sqrt((b+g)/2)}};
+  reset();return{reset,step,enc,about}}
+{const M=mini(),pts=Array.from({length:220},()=>Array.from({length:4},gauss)),LAM=[0,.001,.01,.1,1,10];let lam=.1,ang=30,run=true,r={pred:1,sig:0,it:0};
+const dir=()=>[Math.cos(ang*Math.PI/180),-Math.sin(ang*Math.PI/180)];
+const cloud=Kit.canvas('#cloud',.86,(c,w,h)=>{const k=Math.min(w,h)/2/W0,X=w/2,Y=h/2,d=dir(),dark=Kit.css('--rule');c.strokeStyle=dark;c.lineWidth=1;[1,2].forEach(q=>{c.beginPath();c.arc(X,Y,q*k,0,7);c.stroke()});
+  c.setLineDash([7,6]);c.strokeStyle=Kit.css('--loop');c.lineWidth=2;c.beginPath();c.moveTo(X-d[0]*w,Y-d[1]*w);c.lineTo(X+d[0]*w,Y+d[1]*w);c.stroke();c.setLineDash([]);
+  for(const x of pts){const q=M.enc(x);c.fillStyle=`hsl(${Math.atan2(x[1],x[0])*57.3+180} 68% 50%)`;c.globalAlpha=.85;c.beginPath();c.arc(X+q[0]*k,Y+q[1]*k,Math.max(3,w/130),0,7);c.fill()}c.globalAlpha=1;
+  c.fillStyle=Kit.css('--soft');c.font='14px Figtree,sans-serif';c.fillText('each dot: the note for one table',12,22)});
+const shade=Kit.canvas('#shadow',.36,(c,w,h)=>{const d=dir(),b=Array(25).fill(0),n=b.length;for(const x of pts){const q=M.enc(x),s=q[0]*d[0]+q[1]*d[1],i=Math.floor((s+3)/6*n);if(i>=0&&i<n)b[i]++}const sc=(h-14)/.5,bw=w/n;c.fillStyle=Kit.css('--learn-e');b.forEach((v,i)=>{const H=Math.min(h-4,v/pts.length/(6/n)*sc);c.fillRect(i*bw+1,h-H,bw-2,H)});
+  c.strokeStyle=Kit.css('--loop');c.lineWidth=2.5;c.beginPath();for(let i=0;i<=80;i++){const s=-3+6*i/80,y=h-Math.exp(-s*s/2)/2.5066*sc;i?c.lineTo(i/80*w,y):c.moveTo(0,y)}c.stroke()});
+let smooth={pred:.8,sig:3};const say=()=>{const a=M.about();$('#mini-say').innerHTML=`<b>Update ${r.it}.</b> Guessing error ${smooth.pred.toFixed(4)}, SIGReg score ${smooth.sig.toFixed(1)}.<br>`+(a.size<.06?'<b>Collapsed.</b> The guesses are perfect and every table gets the same note.':a.ball>.97&&a.size>.8?'<b>Healthy.</b> Neighbouring colours sit together: the note says where the ball is, and the glare has been dropped.':a.size<.8&&lam<.005?'The cloud is shrinking or too small. Shorter notes make for smaller errors, so the model is tempted.':`${Math.round(a.ball*100)} % of the note is about the ball, the rest about glare.`)};
+const paint=()=>{cloud();shade();say()};const go=n=>{for(let i=0;i<n;i++){r=M.step(lam);smooth.pred+=.15*(r.pred-smooth.pred);smooth.sig+=.15*(r.sig-smooth.sig)}};
+Kit.slider('#lam',{label:'How much SIGReg counts (λ)',min:0,max:5,step:1,value:3,fmt:i=>LAM[i],on:i=>{lam=LAM[i];if(!run)say()}});Kit.slider('#ang',{label:'Turn the lamp: direction of the shadow',min:0,max:180,step:2,value:30,fmt:v=>v+'°',on:v=>{ang=v;paint()}});
+$('#mini-run').onclick=e=>{run=!run;e.target.textContent=run?'Pause':'Train'};$('#mini-new').onclick=()=>{M.reset();r={it:0};smooth={pred:.8,sig:3};run=true;$('#mini-run').textContent='Pause';paint()};
+if(Kit.still){go(300);run=false;$('#mini-run').textContent='Train'}paint();Kit.whileVisible($('#cloud'),()=>{if(run){go(2);paint()}},45)}
+
+/* ---------- action dials ---------- */
+{const x=[1.1,-.6,.4,1.6,-1.2,.2,-.3,.9],mean=x.reduce((a,b)=>a+b)/8,sd=Math.sqrt(x.reduce((a,b)=>a+(b-mean)**2,0)/8),n=x.map(v=>(v-mean)/sd);let D=[.9,.3,.8];
+const paint=Kit.canvas('#dials',.78,(c,w,h)=>{const m=n.map(v=>v*(1+D[0])+D[1]),att=m.map((v,i)=>Math.tanh(.75*v+.35*m[(i+3)%8])),y=x.map((v,i)=>v+D[2]*att[i]),rows=[['the note going in',x,'--fixed-e'],['after scale and shift',m,'--loss-e'],['the note coming out: input + gate × change',y,'--learn-e']];
+ rows.forEach(([t,a,col],r)=>{const H=h/3,mid=H*(r+.58),bw=w/9;c.fillStyle=Kit.css('--ink');c.font='600 14px Figtree,sans-serif';c.fillText(t,12,H*r+20);c.strokeStyle=Kit.css('--rule');c.beginPath();c.moveTo(0,mid);c.lineTo(w,mid);c.stroke();
+  a.forEach((v,i)=>{const X=bw*(i+.65),k=H*.115;c.fillStyle=Kit.css(col);const q=Math.max(-3,Math.min(3,v));c.fillRect(X,q>0?mid-q*k:mid,bw*.7,Math.abs(q*k));if(r===2){c.strokeStyle=Kit.css('--ink');c.lineWidth=2;c.beginPath();c.moveTo(X-3,mid-x[i]*k);c.lineTo(X+bw*.7+3,mid-x[i]*k);c.stroke();c.lineWidth=1}})});
+ c.fillStyle=Kit.css('--soft');c.font='13px Figtree,sans-serif';c.textAlign='right';c.fillText('thin line = input',w-12,h-8);c.textAlign='left'});
+const s=[['#d1','Scale',-1,1.5],['#d2','Shift',-1.5,1.5],['#d3','Gate',0,1]].map(([q,l,a,b],i)=>Kit.slider(q,{label:l,min:a,max:b,step:.05,value:D[i],fmt:v=>(+v).toFixed(2),on:v=>{D[i]=v;paint()}}));
+$$('[data-act]').forEach(b=>b.onclick=()=>b.dataset.act.split(',').forEach((v,i)=>{s[i].value=v;s[i].dispatchEvent(new Event('input'))}))}
+
+/* ---------- mask ---------- */
+{const bs=$$('#mask-b button'),set=k=>{bs.forEach((b,i)=>b.setAttribute('aria-pressed',i===k));$('#mask').innerHTML=[1,2,3].map(i=>`<span class="${i>k+1?'off':''}">${i>k+1?'hidden':'may read'}<br><b>note ${i}, action ${i}</b></span>`).join('');$('#mask-say').textContent=k===0?'With one note it knows where things are, but not how fast they move.':k===1?'Two notes also reveal motion: the difference between them.':'Three notes are the most it ever sees at once.'};bs.forEach((b,i)=>b.onclick=()=>set(i));set(1)}
+
+/* ---------- plan search on the table ---------- */
+function table(sel){let goal=[.8,.3],mu,sd,S=[],N=300,K=30,round=0;const start=[.14,.72];
+ const roll=a=>{let p=[...start],v=[0,0];const path=[p];for(let t=0;t<5;t++){for(const d of[0,1]){v[d]=.5*v[d]+.06*a[t*2+d]}for(let q=0;q<4;q++){p=[p[0]+v[0]/4,p[1]+v[1]/4];for(const d of[0,1]){const hi=d?.97:.98,lo=d?.03:.02;if(p[d]<lo){p[d]=2*lo-p[d];v[d]*=-1}if(p[d]>hi){p[d]=2*hi-p[d];v[d]*=-1}}path.push(p)}}return path};
+ const cost=p=>{const e=p[p.length-1];return Math.hypot((e[0]-goal[0])*2,e[1]-goal[1])};
+ const draw=()=>{S=Array.from({length:N},()=>{const a=mu.map((m,i)=>m+sd[i]*gauss()),path=roll(a);return{a,path,c:cost(path)}}).sort((p,q)=>p.c-q.c)};
+ const reset=()=>{mu=Array(10).fill(0);sd=Array(10).fill(1);round=0;S=[];draw();paint()};
+ const step=()=>{const e=S.slice(0,K);mu=mu.map((_,i)=>e.reduce((s,q)=>s+q.a[i],0)/K);sd=sd.map((_,i)=>Math.sqrt(e.reduce((s,q)=>s+(q.a[i]-mu[i])**2,0)/K));round++;draw();paint()};
+ const paint=Kit.canvas(sel,.5,(c,w,h)=>{const line=(p,col,lw)=>{c.strokeStyle=col;c.lineWidth=lw;c.beginPath();p.forEach((q,i)=>i?c.lineTo(q[0]*w,q[1]*h):c.moveTo(q[0]*w,q[1]*h));c.stroke()};c.lineJoin='round';
+  c.fillStyle='#06281f';[[0,0],[.5,0],[1,0],[0,1],[.5,1],[1,1]].forEach(([x,y])=>{c.beginPath();c.arc(x*w,y*h,w*.028,0,7);c.fill()});
+  if(S.length){S.slice(K).forEach(q=>line(q.path,'rgba(247,245,234,.10)',1));S.slice(0,K).forEach(q=>line(q.path,'rgba(169,216,242,.6)',1.3));if(round)line(roll(mu),'#fff',3.5)}
+  const g=[goal[0]*w,goal[1]*h],r=Math.max(9,w*.022);c.strokeStyle='#ffd166';c.lineWidth=3;[1,1.9].forEach(k=>{c.beginPath();c.arc(...g,r*k,0,7);c.stroke()});
+  c.fillStyle='rgba(0,0,0,.35)';c.beginPath();c.ellipse(start[0]*w+3,start[1]*h+4,r,r*.9,0,0,7);c.fill();const gr=c.createRadialGradient(start[0]*w-r*.35,start[1]*h-r*.35,1,start[0]*w,start[1]*h,r);gr.addColorStop(0,'#fff');gr.addColorStop(1,'#d9d4bd');c.fillStyle=gr;c.beginPath();c.arc(start[0]*w,start[1]*h,r,0,7);c.fill()});
+ reset();return{reset,step,get round(){return round},get miss(){return cost(roll(mu))},get spread(){return sd.reduce((a,b)=>a+b)/10},set N(v){N=v;reset()},set K(v){K=v;reset()},set goal(g){goal=g;reset()}}}
+{const t=table('#hero-table'),goals=[[.8,.3],[.62,.82],[.9,.7],[.45,.2]];let k=0;const say=()=>$('#hero-say').textContent=t.round?`Round ${t.round}: blue lines are the 30 best of 300 imagined plans, white is their average.`:'Round 0: 300 random plans, faint. The 30 that end nearest the ring are blue.';
+ if(Kit.still){for(let i=0;i<3;i++)t.step();say()}else{say();Kit.whileVisible($('#hero-table'),()=>{if(t.round>=12){k=(k+1)%goals.length;t.goal=goals[k]}else t.step();say()},900)}}
+{const t=table('#table'),cv=$('#table'),say=()=>$('#cem-say').innerHTML=t.round?`<b>Round ${t.round}.</b> The average plan (white) ends ${(t.miss*100).toFixed(1)} cm from the target on a 2 m table. Plans still differ by ${t.spread.toFixed(2)} per number (it started at 1).`:'<b>Round 0.</b> No idea yet: 300 random plans. Blue ones are the best.';
+ $('#cem-1').onclick=()=>{t.step();say()};$('#cem-10').onclick=()=>{for(let i=0;i<10;i++)t.step();say()};$('#cem-r').onclick=()=>{t.reset();say()};cv.onclick=e=>{const r=cv.getBoundingClientRect();t.goal=[Math.max(.05,Math.min(.95,(e.clientX-r.left)/r.width)),Math.max(.08,Math.min(.92,(e.clientY-r.top)/r.height))];say()};cv.style.cursor='crosshair';
+ Kit.slider('#cem-n',{label:'Plans drawn per round',min:40,max:600,step:20,value:300,on:v=>{t.N=v;say()}});Kit.slider('#cem-k',{label:'Best plans kept',min:2,max:40,step:1,value:30,on:v=>{t.K=v;say()}});say()}
+}</script></body></html>

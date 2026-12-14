@@ -1,0 +1,1057 @@
+% LeWorldModel (Maes et al., arXiv 2603.19312): every step drawn explicitly, with plain-English notes.
+% Sources: paper Sec. 3, App. A (SIGReg), App. B (CEM), App. D, Alg. 3; official code
+% github.com/lucas-maes/le-wm (train.py: lejepa_forward; jepa.py: rollout/criterion; module.py: SIGReg,
+% ARPredictor, Embedder). Concrete sizes are the Push-T setting (T=4 frames, history 3, action block 5x2).
+% Big picture: architecture_leworldmodel_overview.tex
+% Build: pdflatex architecture_leworldmodel.tex -> architecture_leworldmodel.pdf
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc,fit}
+
+\definecolor{learn}{HTML}{CFE3F7}  % trained
+\definecolor{fixed}{HTML}{E6E6E6}  % not learned
+\definecolor{lossc}{HTML}{F6D3CF}  % loss / cost
+\definecolor{note}{HTML}{4A4A4A}
+\definecolor{eng}{HTML}{1F5E3A}    % plain English
+\definecolor{loop}{HTML}{B03A2E}
+\definecolor{unused}{HTML}{9A9A9A}
+
+\newcommand{\eng}[1]{\\[2pt]{\color{eng}\footnotesize\itshape #1}}
+\newcommand{\spec}[1]{{\color{note}\footnotesize #1}}
+\definecolor{iocol}{HTML}{2B4C7E} % inputs -> outputs of a module
+\newcommand{\io}[2]{\\[1pt]{\color{iocol}\scriptsize in: #1 $\to$ out: #2}}
+\newcommand{\sym}[1]{{\color{note}\,(#1)}}
+\newcommand{\card}[8]{\node[card, fill=#4] (#1) at (#2,#3) {\textbf{#5}\\[2pt]
+  {\color{iocol}\textbf{takes}} #6\\[2pt]{\color{iocol}\textbf{gives}} #7\\[2pt]{\color{eng}\itshape\textbf{why:} #8}};}
+
+\begin{document}
+\begin{tikzpicture}[x=1mm, y=1mm,
+    font=\sffamily\small,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=8mm, inner sep=3pt, text width=#1},
+    box/.default=24mm,
+    ln/.style={box=#1, fill=learn}, ln/.default=24mm,
+    fx/.style={box=#1, fill=fixed}, fx/.default=24mm,
+    ls/.style={box=#1, fill=lossc}, ls/.default=24mm,
+    img/.style={draw, fill=gray!12, minimum width=22mm, minimum height=13mm, align=center, inner sep=1pt},
+    vec/.style={draw, fill=white, minimum width=#1, minimum height=6mm, inner sep=1pt,
+      path picture={\foreach \i in {1,...,11}{\draw[gray!30]
+        ($(path picture bounding box.south west)!\i/12!(path picture bounding box.south east)$) -- ++(0,6mm);}}},
+    vec/.default=18mm,
+    copyvec/.style={vec=#1, dashed},
+    arr/.style={-{Stealth[length=2.2mm]}, thick},
+    thin arr/.style={-{Stealth[length=1.8mm]}},
+    lbl/.style={font=\sffamily\footnotesize, fill=white, inner sep=1pt, align=center},
+    stp/.style={anchor=west, align=left, text width=48mm, font=\sffamily\small},
+    specnode/.style={anchor=west, align=left, text width=64mm, font=\sffamily\footnotesize},
+    title/.style={font=\sffamily\bfseries\Large, anchor=west},
+    intro/.style={anchor=west, align=left, text width=280mm, text=eng, font=\sffamily\small\itshape},
+    card/.style={draw, rounded corners=2pt, anchor=north, align=left, text width=42mm, minimum height=34mm,
+      font=\sffamily\scriptsize, inner sep=2pt},
+    frame/.style={draw=iocol, rounded corners=4pt, thick, inner sep=3mm},
+  ]
+
+  % column centres: x_t for t = 1..4; z path at x_t-8, action path at x_t+10
+  \def\xa{60}\def\xb{100}\def\xc{140}\def\xd{180}
+
+  % =====================================================================
+  % A. TRAINING
+  % =====================================================================
+  % =====================================================================
+  % 0. WHY THIS DESIGN
+  % =====================================================================
+  \begin{scope}[yshift=200mm]
+  \node[title] at (-14,152) {0. Why this design (read this first)};
+  \node[draw=iocol, thick, rounded corners=3pt, anchor=north west, align=left, text width=282mm, inner sep=3mm,
+    font=\sffamily\small] at (-14,145) {\textbf{The whole system as two functions}\\[3pt]
+    \textbf{1. Trained: the world model $f$.}\quad
+    $\hat z_{t+1} = f(o_{t-2..t},\ a_{t-2..t}) = \text{PredProj}\big(\text{Predictor}(\text{Enc}(o_{t-2..t}),\
+      \text{Emb}(a_{t-2..t}))\big)_t$\\
+    {\color{eng}\itshape Takes the last 3 camera images and the 3 action blocks between them; gives a guess of the
+      next image's 192-number vector.} \textbf{Target:} $z_{t+1}=\text{Enc}(o_{t+1})$, the same encoder applied to
+    the real next frame of the same video, so no labels are needed. \textbf{Training:} choose all weights to
+    minimise $\mathcal L_{\text{pred}} + \lambda\,\text{SIGReg}(Z)$ on clips of robot videos with their actions
+    (sections M, A).\\[4pt]
+    \textbf{2. Deployed: the planner.}\quad
+    $a^\star_{1:5} \approx \arg\min_{a_{1:5}} \lVert \hat z_6(a_{1:5}) - \text{Enc}(o_g)\rVert^2$, \ with
+    $\hat z_{k+1} = f(\text{last 3 vectors}, a_k)$ fed back in\\
+    {\color{eng}\itshape Takes the current image and a goal image; gives 5 action blocks for the robot. Not
+      trained and has no target: a search (CEM) that calls the frozen $f$, then replans after the robot moves
+      (section B).}};
+  \node[anchor=north west, align=left, text width=160mm, font=\sffamily\small] at (-14,105) {
+    \textbf{What is being built.} A \emph{world model}: a network that takes what the camera sees now plus an
+    action, and predicts what happens next. A robot can then try actions ``in its imagination'' and pick good
+    ones before it moves (panel B).\\[4pt]
+    \textbf{Why not predict the next image?} Pixels hold a lot of detail that does not matter for control
+    (lighting, texture, sensor noise). Predicting all of it is hard and slow, and the model spends its effort
+    on the wrong things.\\[4pt]
+    \textbf{The JEPA idea} (Joint-Embedding Predictive Architecture). Squeeze every image into a short vector
+    with an \emph{encoder}, and predict the \emph{next image's vector} instead of its pixels. ``Joint
+    embedding'': the current and the next image go through the same encoder.\\[4pt]
+    \textbf{The catch: collapse.} Both sides of the comparison come from the same encoder, so it can cheat:
+    send every image to one constant vector. Then every prediction is perfect, but the vectors say nothing
+    about the image.\\[4pt]
+    \textbf{Earlier fixes.} Make the targets with a frozen, slowly updated copy of the encoder (EMA); block
+    gradients through the targets (stop-gradient); or use a pretrained encoder and never train it (DINO-WM).
+    Each adds machinery or limits what can be learned.\\[4pt]
+    \textbf{LeWM's fix.} One extra loss term, \textbf{SIGReg}, that requires the vectors of a batch to spread
+    out like a standard round bell-shaped (Gaussian) cloud. A constant vector fails this test badly. Result:
+    two loss terms, one knob ($\lambda$), everything trained together from raw pixels.};
+
+  % mini JEPA diagram
+  \begin{scope}[shift={(160,98)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (0,8) {The JEPA loop in miniature};
+    \node[img, minimum width=12mm, minimum height=8mm] (wo1) at (6,0) {$o_t$};
+    \node[ln=8mm, minimum height=7mm] (we1) at (22,0) {\footnotesize E};
+    \node[vec=10mm] (wz1) at (37,0) {$z_t$};
+    \node[ln=8mm, minimum height=7mm] (wp) at (53,0) {\footnotesize P};
+    \node[vec=10mm] (wzh) at (70,0) {$\hat z_{t+1}$};
+    \node[font=\sffamily\footnotesize] (wa) at (53,11) {action $a_t$};
+    \node[img, minimum width=12mm, minimum height=8mm] (wo2) at (6,-18) {$o_{t+1}$};
+    \node[ln=8mm, minimum height=7mm] (we2) at (22,-18) {\footnotesize E};
+    \node[vec=10mm] (wz2) at (70,-18) {$z_{t+1}$};
+    \draw[arr] (wo1) -- (we1); \draw[arr] (we1) -- (wz1); \draw[arr] (wz1) -- (wp); \draw[arr] (wp) -- (wzh);
+    \draw[thin arr] (wa) -- (wp);
+    \draw[arr] (wo2) -- (we2); \draw[arr] (we2) -- (wz2);
+    \draw[<->, thick, loop] (wzh) -- node[lbl, right, text=loop] {should match} (wz2);
+    \node[font=\sffamily\footnotesize\itshape, text=eng, anchor=north west, text width=95mm] at (0,-26)
+      {E = encoder (the same network twice), P = predictor. No decoder back to pixels: the comparison happens
+      between vectors.};
+  \end{scope}
+
+  % collapse vs Gaussian cloud
+  \begin{scope}[shift={(160,46)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (0,10) {What SIGReg rules out, and what it asks
+      for};
+    \draw[gray!50] (0,-18) rectangle (40,6); \draw[gray!50] (52,-18) rectangle (92,6);
+    \pgfmathsetseed{11}
+    \foreach \i in {1,...,60}{
+      \fill[loop] ({20+0.6*rand},{-6+0.6*rand}) circle (0.5);
+      \fill[learn!60!black] ({72+4.6*(rand+rand+rand)},{-6+3.4*(rand+rand+rand)}) circle (0.5);}
+    \node[font=\sffamily\footnotesize, align=center, text width=40mm] at (20,-24) {collapsed: every image $\to$
+      (almost) the same vector};
+    \node[font=\sffamily\footnotesize, align=center, text width=40mm] at (72,-24) {healthy: a round cloud,
+      different images far apart};
+  \end{scope}
+
+  \end{scope}
+
+  % =====================================================================
+  % M. MODULE MAP: every learned function as a frame, its parts inside as cards (data-flow order)
+  % =====================================================================
+  \begin{scope}[yshift=12mm]
+  \node[title] at (-14,198) {M. Module map: the parts and how they fit};
+  \node[intro] at (-14,191) {Plain English: every part below is a function. Each card says what it takes, what it
+    gives, and why it is there. Read left to right; the step numbers say where each part is drawn in detail.};
+
+  % ---------------- Frame 1: the world model f (trained)
+  \draw[frame] (-16,186) rectangle (275,80);
+  \node[anchor=north west, align=left, text width=286mm, font=\sffamily\small] at (-14,185) {\textbf{World
+    model $f$ (trained, everything blue).} \textbf{Job:} from the last 3 camera images and the actions between
+    them, guess the 192-number vector of the \emph{next} image. \textbf{What teaches it:} the same encoder's
+    vector of the real next image (a later frame of the same video clip; no labels), plus SIGReg so the vectors
+    stay spread out.};
+
+  % input box
+  \node[box=22mm, fill=white] (Min) at (-3,140) {\footnotesize\textbf{Input}\\[1pt]\scriptsize the last 3 camera
+    images\sym{$o_1..o_3$}\\[2pt] and the 3 action blocks between them\sym{$a_1..a_3$}};
+
+  % Encoder (nested frame)
+  \node[font=\sffamily\scriptsize\bfseries, anchor=south west, text=iocol] (MlblE) at (17,161)
+    {Encoder: what is in this image? (Steps 2--4; once per image)};
+  \card{MViT}{40}{160}{learn}{ViT-Tiny (Step 2)}{one camera image\sym{$o_t$, 224$\times$224 RGB}}{a 192-number
+    summary of the whole image (its [CLS] token)}{turns pixels into a short description. Learns only through
+    $f$'s losses.}
+  \card{MProj}{90}{160}{learn}{Projector (Step 3)}{the ViT's summary}{the \textbf{frame vector}, what everything
+    after this uses\sym{$z_t$, 192}}{MLP 192$\to$2048$\to$192 with BatchNorm. Lets SIGReg shape the vectors; the ViT's final
+    LayerNorm would block that.}
+  \node[frame, fit=(MViT)(MProj)(MlblE)] (MfE) {};
+
+  % Predictor (nested frame)
+  \node[font=\sffamily\scriptsize\bfseries, anchor=south west, text=iocol] (MlblP) at (127,161)
+    {Predictor: what will the next image's vector be? (Steps 7--8, panel A2)};
+  \card{MPrep}{146}{160}{learn}{Slot tags (Step 7)}{the window's frame vectors\sym{$z_1..z_3$}}{the same vectors,
+    each tagged with its slot\sym{$z_t{+}p_t$}}{attention ignores order; the learned slot vector $p_t$ says
+    ``oldest'', ``middle'' or ``newest''.}
+  \card{MBlk}{196}{160}{learn}{6 AdaLN-zero blocks (Step 7, A2)}{the tagged tokens, plus each slot's action
+    vector\sym{$c_t$}}{one updated token per slot, having read slots $1..t$\sym{$h_1..h_3$}}{the action sets
+    each token's scale, shift and gate; causal attention brings in the earlier frames.}
+  \card{MHead}{246}{160}{learn}{Norm + pred.\ projector (Step 8)}{the updated tokens}{the guesses: the next
+    image's vector for each slot\sym{$\hat z_2,\hat z_3,\hat z_4$}}{maps back into the encoder's space so a guess
+    can be compared with a real frame vector.}
+  \node[frame, fit=(MPrep)(MBlk)(MHead)(MlblP)] (MfP) {};
+
+  % arrows along row 1 (fixed height y=146)
+  \draw[arr] (Min.east |- 0,146) -- node[lbl, above=1pt] {\scriptsize images} (MViT.west |- 0,146);
+  \draw[arr] (MViT.east |- 0,146) -- (MProj.west |- 0,146);
+  \draw[arr] (MProj.east |- 0,146) -- node[lbl, above=1pt] {\scriptsize $z$} (MPrep.west |- 0,146);
+  \draw[arr] (MPrep.east |- 0,146) -- (MBlk.west |- 0,146);
+  \draw[arr] (MBlk.east |- 0,146) -- (MHead.west |- 0,146);
+
+  % row 2
+  \card{MEmb}{40}{116}{learn}{Action embedder (Step 6)}{one action block: the 5 robot commands between two
+    images\sym{$a_t$, 10 numbers}}{the action as a vector the predictor can use\sym{$c_t$, 192}}{gives actions
+    the predictor's width. Learns through the prediction loss.}
+  \card{MSig}{90}{116}{lossc}{SIGReg (Step 11)}{all frame vectors of the batch\sym{$Z$, 4$\times$128$\times$192}}{one
+    number: how far the cloud of vectors is from a round Gaussian}{stops collapse (every image $\to$ the same
+    vector would make the prediction loss trivially 0).}
+  \node[box=36mm, dashed, fill=white, minimum height=14mm] (Mtgt) at (146,100) {\scriptsize\textbf{target:} the
+    Encoder's vectors of the \emph{real} images 2--4\sym{$z_2,z_3,z_4$}\\[1pt]copy of the Projector's output, no
+    stop-gradient};
+  \card{MLp}{196}{116}{lossc}{Prediction loss (Steps 9--10)}{the 3 guesses and the 3 real vectors}{one number:
+    the mean squared difference\sym{$\mathcal L_{\text{pred}}$}}{the only signal about how the world moves.
+    Total loss $=\mathcal L_{\text{pred}} + 0.1\cdot$SIGReg (0.09 in the code); one gradient step updates every blue part.}
+  \node[box=36mm, fill=white, minimum height=14mm] (Mout) at (246,100) {\scriptsize\textbf{Output:} guessed next
+    vectors $\hat z_2,\hat z_3,\hat z_4$\\[1pt]$\to$ prediction loss (training), or fed back in (planning)};
+
+  % arrows into row 2
+  \draw[arr] (Min.south) |- node[lbl, pos=0.3, left] {\scriptsize actions} (MEmb.west |- 0,100);
+  \draw[arr] (MEmb.north) -- ++(0,5) -| node[lbl, pos=0.3, above] {\scriptsize $c_1..c_3$} (MBlk.south);
+  \draw[arr] (MProj.south) -- node[lbl, right] {\scriptsize all $z$} (MSig.north);
+  \draw[arr] (MHead.south) -- (Mout.north);
+  \draw[arr] (Mout.west) -- (MLp.east |- Mout.west);
+  \draw[arr] (Mtgt.east) -- (MLp.west |- Mtgt.east);
+
+  % ---------------- link between the frames
+  \draw[arr, iocol] (130,80) -- node[lbl, right, text=iocol] {\scriptsize after training: Encoder, Action embedder
+    and Predictor are frozen and reused} (130,73);
+
+  % ---------------- Frame 2: the planner (not trained)
+  \draw[frame] (-16,73) rectangle (275,13);
+  \node[anchor=north west, align=left, text width=286mm, font=\sffamily\small] at (-14,72) {\textbf{Planner (not
+    trained; uses the frozen $f$).} \textbf{Job:} find the 5 action blocks whose imagined result is closest to a
+    goal image. \textbf{What teaches it:} nothing; it is a search (CEM) that only calls $f$.};
+  \node[box=22mm, fill=white] (Nin) at (-3,44) {\footnotesize\textbf{Input}\\[1pt]\scriptsize the current camera
+    image\sym{$o_1$}\\[2pt]and a goal image\sym{$o_g$}};
+  \card{NEnc}{40}{62}{learn}{Encode (B1--2)}{the current image and the goal image}{their frame
+    vectors\sym{$z_1$, $z_g$}}{planning happens between vectors. Frozen Encoder.}
+  \card{NSam}{86}{62}{fixed}{Sample plans (B3--4)}{the current search centre and spread\sym{$\mu,\sigma$}}{300
+    random plans, each 5 action blocks}{candidates to try in imagination. Fixed rule.}
+  \card{NImg}{132}{62}{learn}{Imagine (B5)}{$z_1$ and one plan}{the imagined vector after 5
+    blocks\sym{$\hat z_6$}}{calls the frozen Action embedder + Predictor 5 times, feeding each guess back in.}
+  \card{NCost}{178}{62}{lossc}{Score (B6)}{the imagined end vector and the goal vector}{one cost per
+    plan\sym{$\lVert\hat z_6-z_g\rVert^2$}}{says which plans get close to the goal. Fixed rule.}
+  \card{NRef}{224}{62}{fixed}{Keep best 30, refit (B7--8)}{the 300 plans and their costs}{a new centre and
+    spread\sym{$\mu,\sigma$}}{moves the search towards good plans; 30 rounds. Fixed rule.}
+  \node[box=18mm, fill=white] (Nout) at (263,44) {\scriptsize\textbf{Output:} 5 action blocks $\to$ robot
+    does them, then replans (B9)};
+  \draw[arr] (Nin.east |- 0,48) -- (NEnc.west |- 0,48);
+  \draw[arr] (NSam.east |- 0,48) -- (NImg.west |- 0,48);
+  \draw[arr] (NImg.east |- 0,48) -- (NCost.west |- 0,48);
+  \draw[arr] (NCost.east |- 0,48) -- (NRef.west |- 0,48);
+  \draw[arr] (NRef.east |- 0,48) -- (Nout.west |- 0,48);
+  \draw[arr] (NEnc.south) -- ++(0,-2) -| node[lbl, pos=0.25, below] {\scriptsize $z_1$} (NImg.south);
+  \draw[arr] (NEnc.south) ++(4,0) -- ++(0,-6) -| node[lbl, pos=0.4, below] {\scriptsize $z_g$} (NCost.south);
+  \draw[arr, loop] (NRef.south) -- ++(0,-11) -| node[lbl, pos=0.25, below, text=loop] {\scriptsize repeat}
+    ([xshift=-6mm]NSam.south);
+  \end{scope}
+
+  \node[title] at (-14,16) {A. Training: one batch, step by step};
+  \node[intro] at (-14,9) {Plain English: show the model short clips of a robot moving. It learns to squeeze each
+    camera image into 192 numbers, and to guess the next image's numbers from the previous ones plus the action
+    the robot took. Everything blue is learned at the same time, from scratch.};
+
+  % ---- Step 1: frames
+  \node[stp] at (-14,-8) {\textbf{Step 1 · Take a clip}\eng{4 images in a row from one video, plus the
+    robot's actions between them}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3,\xd/4}
+    \node[img] (o\t) at (\x-8,-8) {$o_{\t}$\\[-1pt]{\footnotesize image \t}};
+  \node[specnode] at (208,-8) {\spec{$224{\times}224$ RGB. Consecutive frames are 5 env steps apart (frame
+    skip 5). A batch holds $B{=}128$ such clips; every step below runs on all of them in parallel.}};
+
+  % ---- Step 2: encoder
+  \node[stp] at (-14,-30) {\textbf{Step 2 · Encode each image}\eng{cuts the image into 256 tiles of
+    $14{\times}14$ pixels, lets the tiles share information, keeps one ``summary'' token}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3,\xd/4}{
+    \node[ln=30mm] (e\t) at (\x-8,-30) {\textbf{Encoder}\io{image $o_{\t}$}{summary, 192}};
+    \draw[arr] (o\t) -- (e\t);}
+  \node[specnode] at (208,-30) {\spec{ViT-Tiny (${\sim}5$M params): patch 14, 12 layers, 3 heads, width 192.
+    Output = last-layer [CLS] token (192 numbers). Same weights for all 4 frames. Code: C2.}};
+
+  % ---- Step 3: projector
+  \node[stp] at (-14,-48) {\textbf{Step 3 · Projector}\eng{one small layer that reshapes the summary}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3,\xd/4}{
+    \node[ln=30mm] (p\t) at (\x-8,-48) {\textbf{Projector}\io{summary}{frame vector $z_{\t}$}};
+    \draw[arr] (e\t) -- (p\t);}
+  \node[specnode] at (208,-48) {\spec{MLP: Linear(192$\to$2048), BatchNorm1d, GELU, Linear(2048$\to$192). Code: C2.}
+    \eng{needed because the ViT ends in LayerNorm, which would fight the Gaussian shape SIGReg asks for
+    (Step 11)}};
+
+  % ---- Step 4: frame vectors
+  \node[stp] at (-14,-64) {\textbf{Step 4 · Frame vectors}\eng{each image is now a list of 192 numbers}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3,\xd/4}{
+    \node[vec] (z\t) at (\x-8,-64) {$z_{\t}$};
+    \draw[arr] (p\t) -- (z\t);}
+  \node[specnode] at (208,-64) {\spec{$z_{1:4}=(z_1,z_2,z_3,z_4)$, tensor shape $(B,T,d)=(128,4,192)$.}
+    \eng{$z_{1:4}$ just means ``the list $z_1$ to $z_4$''}};
+
+  % ---- Step 5: actions
+  \node[stp] at (-14,-82) {\textbf{Step 5 · Actions}\eng{$a_t$ = what the robot did between image $t$ and
+    image $t{+}1$}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3}
+    \node[box=17mm] (a\t) at (\x+10,-82) {$a_{\t}$\\[-1pt]{\scriptsize 5 actions}};
+  \node[box=17mm, draw=unused, text=unused, dashed] (a4) at (\xd+10,-82) {$a_{4}$\\[-1pt]{\scriptsize not used}};
+  \node[specnode] at (208,-82) {\spec{One block = the 5 low-level actions between two frames, flattened
+    (Push-T: $5{\times}2 = 10$ numbers). $a_4$ is embedded in the code but never fed to the predictor.}};
+
+  % ---- Step 6: action embedder
+  \node[stp] at (-14,-100) {\textbf{Step 6 · Embed actions}\eng{$c_t$ = the embedded action: $a_t$ turned into a
+    vector the predictor can use}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3}{
+    \node[ln=20mm, inner sep=2pt] (ae\t) at (\x+10,-98) {\footnotesize Action embedder\io{$a_{\t}$, 10}{$c_{\t}$, 192}};
+    \draw[arr] (a\t) -- (ae\t);
+    \node (c\t) at (\x+10,-110) {$c_{\t}$};
+    \draw[arr] (ae\t) -- (c\t);}
+  \node[font=\sffamily\footnotesize\itshape, text=eng, align=center, text width=18mm] at (\xd-8,-100)
+    {$z_4$ is not an input; it is only a target (Step 9)};
+  \node[specnode] at (208,-100) {\spec{Conv1d with kernel 1 (= the same linear map at each step, no mixing
+    across time), then a 2-layer MLP with SiLU.}};
+
+  % ---- Step 7: predictor
+  \node[stp] at (-14,-133) {\textbf{Step 7 · Predictor}\eng{one pass makes 3 guesses at once. Guess $t$ may
+    look at images \textbf{and actions} $1..t$, never later ones (``causal mask'')}};
+  \draw[rounded corners=3pt, fill=learn] (37,-119) rectangle (163,-147);
+  \node[font=\sffamily\bfseries\small, align=center] at (100,-122.5) {Predictor (one transformer, 3 input positions)\io{\mdseries $z_1..z_3$ and $c_1..c_3$}{\mdseries 3 updated tokens $h_1..h_3$ (B,3,192)}};
+  \foreach \x/\t/\s in {\xa/1/{z_1},\xb/2/{z_1,z_2},\xc/3/{z_1,z_2,z_3}}{
+    \node[draw, fill=white, rounded corners=2pt, align=center, text width=34mm, inner sep=1.5pt,
+      font=\sffamily\footnotesize] (slot\t) at (\x+1,-136) {position \t: one token, $z_{\t}$\\
+      {\scriptsize its layers tuned by $c_{\t}$ (panel A2)}\\
+      may see $\s$\\guesses frame \the\numexpr\t+1\relax};
+    \draw[arr] (z\t.south) -- (\x-8,-119);
+    \draw[arr] (c\t) -- (\x+10,-119);}
+  % causal mask picture
+  \begin{scope}[shift={(176,-128)}]
+    \node[font=\sffamily\footnotesize\bfseries] at (12,8) {attention mask};
+    \foreach \i in {1,2,3}{ \foreach \j in {1,2,3}{
+      \ifnum\j>\i\relax\else \fill[learn!70!black!55] (\j*8-8,-\i*6+6) rectangle ++(8,-6); \fi
+      \draw (\j*8-8,-\i*6+6) rectangle ++(8,-6);}}
+    \foreach \j in {1,2,3} \node[font=\sffamily\scriptsize] at (\j*8-4,3) {$z_{\j}$};
+    \foreach \i in {1,2,3} \node[font=\sffamily\scriptsize, anchor=east] at (-0.5,-\i*6+3) {pos \i};
+    \node[font=\sffamily\scriptsize\itshape, text=eng, align=center, text width=30mm] at (12,-25)
+      {shaded = allowed to look; each cell is one token $z_j$, already reshaped by its own action $c_j$};
+  \end{scope}
+  \node[specnode] at (208,-133) {\spec{6 layers, 16 heads, 10\% dropout (${\sim}10$M params). Code: C3. Before the first layer a learned
+    \textbf{position vector} $p_t$ is added to each token ($z_t{+}p_t$), so attention knows which slot of the
+    window (1st, 2nd, 3rd) a token is in. History window $N{=}3$. The action enters every layer through \textbf{AdaLN-zero}:
+    $c_t$ sets a shift, scale and gate for token $t$; the gate starts at 0, so actions fade in during
+    training. $c_t$ is never a token of its own and is never added
+    to $z_t$.}\eng{the action ``turns the knobs'' of each layer for its own position; drawn in full in
+    panel A2}};
+
+  % ---- Step 8: predictor projector -> guesses
+  \node[stp] at (-14,-160) {\textbf{Step 8 · Guesses}\eng{a second small layer gives the guessed
+    vectors $\hat z_2,\hat z_3,\hat z_4$ (hat = guess)}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3}{
+    \node[ln=30mm] (pp\t) at (\x-8,-160) {\textbf{Pred.\ projector}\io{token $h_{\t}$}{guess $\hat z_{\the\numexpr\t+1\relax}$}};
+    \draw[arr] (\x-8,-147) -- (pp\t);
+    \node[vec] (zh\t) at (\x-8,-176) {$\hat z_{\the\numexpr\t+1\relax}$};
+    \draw[arr] (pp\t) -- (zh\t);}
+  \node[specnode] at (208,-160) {\spec{Same MLP design as the Step-3 projector. Code: C3.}};
+
+  % ---- Step 9: compare
+  \node[stp] at (-14,-196) {\textbf{Step 9 · Compare each guess with the real vector}\eng{the real $z_2,z_3,
+    z_4$ come straight from Step 4 (no frozen copy, no stop-gradient)}};
+  \foreach \x/\t in {\xa/1,\xb/2,\xc/3}{
+    \node[copyvec=14mm] (zt\t) at (\x+13,-176) {$z_{\the\numexpr\t+1\relax}$};
+    \node[ls=28mm] (d\t) at (\x+2,-196) {$\lVert \hat z_{\the\numexpr\t+1\relax} - z_{\the\numexpr\t+1\relax}
+      \rVert^2$\io{guess, real vector}{192 squared gaps}};
+    \draw[arr] (zh\t) -- (zh\t |- d\t.north);
+    \draw[arr] (zt\t) -- (zt\t |- d\t.north);}
+  \node[font=\sffamily\footnotesize\itshape, text=eng, align=left, text width=24mm, anchor=west] at (\xd-14,-176)
+    {dashed = real vectors, copied from Step 4};
+  \node[specnode] at (208,-196) {\spec{Squared difference per number. This is ``teacher forcing'': every
+    guess starts from real vectors, never from earlier guesses.}};
+
+  % ---- Step 10: prediction loss
+  \node[stp] at (-14,-216) {\textbf{Step 10 · Prediction loss}\eng{one number: how wrong the guesses are on
+    average}};
+  \node[ls=70mm] (lpred) at (\xb+2,-216) {$\mathcal L_{\text{pred}}$ = mean of all squared differences\\
+    {\footnotesize over 3 guesses $\times$ 192 numbers $\times$ 128 clips}\io{all squared gaps}{one number}};
+  \foreach \t in {1,2,3} \draw[arr] (d\t.south) -- (d\t.south |- lpred.north);
+
+  % ---- Step 11: SIGReg
+  \node[stp] at (-14,-248) {\textbf{Step 11 · SIGReg (anti-collapse)}\eng{without it the encoder could map
+    every image to the same vector and every guess would be perfect. SIGReg asks the vectors to spread out
+    like a round bell-shaped cloud}};
+  \node[ls=34mm] (s1) at (70,-248) {\textbf{(a) group}\\\footnotesize for each frame position $t{=}1..4$
+    separately: the 128 vectors $z_t$ of the batch
+    \eng{one cloud of 128 points per position}\io{$Z$ (4,128,192)}{4 clouds of 128 points}};
+  \node[ls=34mm] (s2) at (110,-248) {\textbf{(b) directions}\\\footnotesize pick $M{=}1024$ random unit
+    directions $u_m$ in 192-D
+    \eng{1024 random ways to look at the cloud}\io{nothing}{1024 directions $u_m$}};
+  \node[ls=34mm] (s3) at (150,-248) {\textbf{(c) project}\\\footnotesize $h_m = z\cdot u_m$: 128 numbers
+    per direction
+    \eng{the cloud's ``shadow'' on one line}\io{a cloud, the directions}{1024 shadows}};
+  \node[ls=34mm] (s4) at (190,-248) {\textbf{(d) test}\\\footnotesize Epps--Pulley: compare the shadow's
+    characteristic function with $\mathcal N(0,1)$'s at 17 points, $t\in[0,3]$, weight $e^{-t^2/2}$,
+    $\times 128$
+    \eng{is each shadow a standard bell curve?}\io{one shadow}{a gap score}};
+  \node[ls=34mm] (s5) at (230,-248) {\textbf{(e) average}\\\footnotesize over 1024 directions and 4
+    positions $\Rightarrow$ SIGReg$(Z)$
+    \eng{if every shadow is a bell curve, the whole cloud is one (Cram\'er--Wold)}\io{4$\times$1024 scores}{SIGReg$(Z)$}};
+  \foreach \a/\b in {s1/s2,s2/s3,s3/s4,s4/s5} \draw[arr] (\a) -- (\b);
+  \node[font=\sffamily\footnotesize, text=note, anchor=north west, text width=190mm] at (53,-268)
+    {Input: all of $z_1..z_4$ from Step 4 ($Z\in\mathbb R^{T\times B\times d}$). Paper App.~A quotes quadrature
+    nodes in $[0.2,4]$; the released code uses 17 knots on $[0,3]$. Code: C4.};
+
+  % ---- Step 12: total loss and update
+  \node[stp] at (-14,-290) {\textbf{Step 12 · Total loss, then learn}\eng{one gradient step updates every
+    blue box together, the encoder included}};
+  \node[ls=92mm] (ltot) at (\xc,-290) {$\mathcal L = \mathcal L_{\text{pred}} + \lambda\,\text{SIGReg}(Z),
+    \quad \lambda = 0.1$\eng{guess well, but keep the vectors spread out}\io{$\mathcal L_{\text{pred}}$, SIGReg}{one number $\mathcal L$}};
+  \draw[arr] (lpred.west) -- (44,-216) -- (44,-290) -- (ltot.west);
+  \draw[arr] (s5.south) |- (ltot.east);
+  \node[specnode, text width=190mm] at (53,-306) {\spec{Gradients reach encoder, projector, action embedder,
+    predictor and predictor projector from both terms, including through the real targets $z_2..z_4$.
+    $\lambda$ is the only hyperparameter that needs tuning (paper 0.1; released config 0.09). Batch 128. Code: C1.}};
+
+  % =====================================================================
+  % A2. INSIDE THE PREDICTOR: WHAT c_t DOES TO z_t
+  % Source: le-wm module.py (ARPredictor, Transformer, ConditionalBlock), jepa.py (predict, rollout).
+  % =====================================================================
+  \node[title] at (-14,-322) {A2. Inside the predictor: what the action $c_t$ does to the frame vector $z_t$};
+  \node[intro] at (-14,-330) {Plain English: position $t$ holds \emph{one} token, $z_t$. The action $c_t$ is
+    not a second token and is not added to $z_t$. Instead, in every block it sets three dials for that token:
+    how much to stretch each of its numbers (scale), how much to move each one (shift), and how much of the
+    block's update to keep (gate). The token's numbers are what the network works on; the action decides
+    how they are worked on. Top strip: where this happens in the whole system. Red frame: one position $t$
+    going through one of the 6 blocks.};
+
+  % --- big-picture strip: the whole system around the predictor
+  \node[img, minimum width=20mm, minimum height=8mm] (Go) at (2,-347) {\footnotesize $o_1,o_2,o_3$\\[-2pt]
+    \scriptsize images (Step 1)};
+  \node[ln=30mm, minimum height=7mm] (Genc) at (40,-347) {\footnotesize Encoder + Projector\\[-2pt]
+    \scriptsize Steps 2--4\io{image}{$z$}};
+  \node[box=20mm, minimum height=8mm] (Ga) at (2,-382) {\footnotesize $a_1,a_2,a_3$\\[-2pt]
+    \scriptsize actions (Step 5)};
+  \node[ln=30mm, minimum height=7mm] (Gemb) at (40,-382) {\footnotesize Action embedder\\[-2pt]
+    \scriptsize Step 6\io{action block}{$c$}};
+  \draw[arr] (Go) -- (Genc); \draw[arr] (Ga) -- (Gemb);
+  \draw[rounded corners=3pt, fill=learn] (93,-354) rectangle (195,-372);
+  \node[font=\sffamily\scriptsize\bfseries, anchor=north west, fill=learn, inner sep=0.5pt] at (94,-354.5) {Predictor: 6 blocks (Step 7)\ \ {\color{iocol}\mdseries in: $z_1..z_3$, $c_1..c_3$ $\to$ out: $\hat z_2..\hat z_4$}};
+  \foreach \x/\k in {110/1,144/2,178/3}{
+    \node[vec=12mm] (Gz\k) at (\x,-347) {$z_{\k}$};
+    \ifnum\k<3 \node[draw, fill=white, rounded corners=2pt, minimum width=22mm, minimum height=6mm,
+      font=\sffamily\scriptsize] (Gs\k) at (\x,-364) {position \k};
+    \else \node[draw=loop, very thick, fill=white, rounded corners=2pt, minimum width=22mm, minimum height=6mm,
+      font=\sffamily\scriptsize] (Gs\k) at (\x,-364) {position $t$ (= 3)}; \fi
+    \draw[arr] (Gz\k) -- (Gs\k);
+    \node[font=\small] (Gc\k) at (\x-8,-382) {$c_{\k}$};
+    \draw[arr, loop] (Gc\k) -- (\x-8,-367);
+    \node[vec=11mm] (Gh\k) at (\x+7,-382) {$\hat z_{\the\numexpr\k+1\relax}$};
+    \draw[arr] (\x+7,-367) -- (Gh\k);}
+  \draw[thick] (Genc.east) -- (60,-347) |- (178,-340.5);
+  \draw[thick] (Gemb.east) -- (60,-382) |- (170,-388.5);
+  \foreach \x in {110,144,178} \draw[thin arr] (\x,-340.5) -- (\x,-344);
+  \foreach \x in {102,136,170} \draw[thin arr] (\x,-388.5) -- (\x,-384.8);
+  \node[font=\sffamily\scriptsize, text=loop, anchor=east] at (101,-376.5) {dials};
+  \node[font=\sffamily\scriptsize\itshape, text=eng, align=center, text width=28mm] at (40,-364.5)
+    {each image and each action becomes one vector};
+  \node[box=62mm, minimum height=7mm, fill=lossc] (Gtr) at (240,-352) {\footnotesize \textbf{training}: compare all
+    3 guesses with the real $z_2,z_3,z_4$ (Steps 9--10)};
+  \node[box=62mm, minimum height=7mm, draw=loop] (Gpl) at (240,-374) {\footnotesize \textbf{planning}: append the
+    last guess $\hat z_4$, drop the oldest: the next window is $z_2,z_3,\hat z_4$ (B, Step 5)};
+  \draw[thick] (Gh3.east) -- (202,-382);
+  \draw[arr] (202,-382) |- (Gtr.west);
+  \draw[arr] (202,-382) |- (Gpl.west);
+
+  % --- zoom frame around the detailed block
+  \draw[loop, dashed, thick, rounded corners=4pt] (-14,-398) rectangle (274,-468);
+  \node[font=\sffamily\footnotesize\bfseries, text=loop, anchor=south west, fill=white, inner sep=1pt]
+    at (-12,-399.5) {Zoom: position $t$ from the strip above, through one of its 6 blocks};
+
+  \begin{scope}[yshift=-66mm]
+  % --- action path (top row)
+  \node[box=16mm, minimum height=7mm] (Ac) at (-2,-348) {$c_t$\\[-2pt]{\scriptsize 192 numbers}};
+  \node[ln=30mm, minimum height=7mm] (Amod) at (24,-348) {\footnotesize SiLU $\to$ Linear\\[-2pt]
+    \scriptsize this block's own weights, start at 0\io{$c_t$}{6 dials $\times$ 192}};
+  \draw[arr] (Ac) -- (Amod);
+  \node[font=\sffamily\scriptsize, anchor=south west, text=note] at (40,-347)
+    {gives $6\times192$ numbers for token $t$ only (other positions get their own, from their own $c$)};
+  \draw[thick] (Amod.east) -- (190,-348);
+
+  % --- token path (main row)
+  \def\yr{-372}
+  \node[vec=16mm] (Az) at (-2,\yr) {$z_t{+}p_t$};
+  \node[fx=16mm, minimum height=7mm] (Aln1) at (20,\yr) {\footnotesize LayerNorm\io{token}{normed}};
+  \node[box=18mm, minimum height=7mm, fill=lossc!40] (Amd1) at (42,\yr) {\footnotesize $\times(1{+}\text{scale})$\\[-2pt]\footnotesize $+\,\text{shift}$\io{token, dials}{token}};
+  \node[ln=18mm, minimum height=7mm] (Aatt) at (66,\yr) {\footnotesize attention\io{tokens $1..t$}{update}};
+  \node[box=14mm, minimum height=7mm, fill=lossc!40] (Ag1) at (88,\yr) {\footnotesize $\times$ gate\io{update}{kept part}};
+  \node[draw, circle, inner sep=1pt] (Ap1) at (104,\yr) {$+$};
+  \node[fx=16mm, minimum height=7mm] (Aln2) at (120,\yr) {\footnotesize LayerNorm\io{token}{normed}};
+  \node[box=18mm, minimum height=7mm, fill=lossc!40] (Amd2) at (142,\yr) {\footnotesize $\times(1{+}\text{scale})$\\[-2pt]\footnotesize $+\,\text{shift}$\io{token, dials}{token}};
+  \node[ln=18mm, minimum height=7mm] (Amlp) at (166,\yr) {\footnotesize MLP\io{token}{update}};
+  \node[box=14mm, minimum height=7mm, fill=lossc!40] (Ag2) at (190,\yr) {\footnotesize $\times$ gate\io{update}{kept part}};
+  \node[draw, circle, inner sep=1pt] (Ap2) at (206,\yr) {$+$};
+  \node[vec=12mm] (Ah) at (222,\yr) {$h_t$};
+  \node[box=34mm, minimum height=7mm, fill=learn] (Afin) at (254,\yr) {\footnotesize 5 more blocks like this\\[-2pt]
+    \footnotesize $\to$ LayerNorm $\to$ pred.\ proj.\io{$h_t$}{$\hat z_{t+1}$}};
+  \node[vec=14mm] (Azh) at (254,-392) {$\hat z_{t+1}$};
+  \foreach \a/\b in {Az/Aln1,Aln1/Amd1,Amd1/Aatt,Aatt/Ag1,Ag1/Ap1,Ap1/Aln2,Aln2/Amd2,Amd2/Amlp,Amlp/Ag2,Ag2/Ap2,
+    Ap2/Ah,Ah/Afin,Afin/Azh} \draw[arr] (\a) -- (\b);
+  % dials from the action path
+  \foreach \n/\l in {Amd1/{scale, shift},Ag1/{gate},Amd2/{scale, shift},Ag2/{gate}}
+    \draw[arr, loop] (\n.north |- 0,-348) -- node[lbl, pos=0.6, text=loop] {\scriptsize \l} (\n.north);
+  % skips (below the row)
+  \draw[arr] (9,\yr) -- (9,-381) -| (Ap1.south);
+  \draw[arr] (111,\yr) -- (111,-381) -| (Ap2.south);
+  \node[font=\sffamily\scriptsize, text=note, fill=white, inner sep=0.5pt] at (36,-381) {skip: keep the token as it was};
+  \node[font=\sffamily\scriptsize, text=note, fill=white, inner sep=0.5pt] at (150,-381) {skip};
+  % attention reads other tokens
+  \node[font=\sffamily\scriptsize, align=center, text width=34mm] (Aoth) at (66,-392)
+    {tokens $1..t$ (each already reshaped by its \emph{own} action)};
+  \draw[arr] (Aoth.north) -- (Aatt.south);
+  % one-line notes under the steps
+  \node[font=\sffamily\scriptsize\itshape, text=eng, align=center, text width=20mm] at (20,-388)
+    {every number to mean 0, spread 1};
+  \node[font=\sffamily\scriptsize\itshape, text=eng, align=center, text width=22mm] at (188,-392)
+    {the MLP reworks the token on its own};
+  \node[font=\sffamily\scriptsize\itshape, text=eng, align=left, text width=42mm, anchor=east] at (247,-393)
+    {$\hat z_{t+1}$ is in the same space as the encoder's $z$, so it can be compared with the real $z_{t+1}$
+    (Step 9) or appended to the input (planning, Step 5)};
+
+  % --- (a) what the dials do to the numbers: bar chart
+  \begin{scope}[shift={(-10,-412)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (0,4) {(a) Same token, two different actions};
+    \newcommand{\bars}[3]{% x offset, list of value/changed, label
+      \draw[gray] (#1-1,0) -- (#1+25,0);
+      \foreach \v/\ch [count=\k] in {#2}{
+        \ifnum\ch=1 \fill[loop!75] (#1+\k*3-3,0) rectangle ++(2.2,{\v*6});
+        \else \fill[learn!60!black] (#1+\k*3-3,0) rectangle ++(2.2,{\v*6}); \fi}
+      \node[font=\sffamily\scriptsize, align=center, text width=26mm] at (#1+11,-12) {#3};}
+    \begin{scope}[yshift=-14mm]
+      \bars{0}{0.8/0,-0.5/0,1.2/0,-1.0/0,0.3/0,0.6/0,-0.9/0,0.2/0}{after LayerNorm\\(no action yet)}
+      \bars{32}{1.6/1,-0.5/0,1.2/0,-0.5/1,0.9/1,0.6/0,-0.9/0,-0.3/1}{$c_t$ = ``push right''}
+      \bars{64}{0.4/1,0.3/1,1.2/0,-1.0/0,0.3/0,1.2/1,-0.9/0,0.2/0}{$c_t$ = ``push up''}
+    \end{scope}
+    \node[font=\sffamily\footnotesize, anchor=north west, align=left, text width=92mm] at (0,-32)
+      {Each bar is one of the token's 192 numbers (8 shown). The action's \emph{scale} turns individual numbers
+      up or down, its \emph{shift} moves them (red = changed). So the attention or MLP that comes next sees a
+      different version of the same frame for each action. Because it \emph{multiplies}, the action's effect
+      depends on what is in $z_t$: a number that is 0 stays near 0 however much it is scaled. The
+      \emph{gate} (also from $c_t$, one per number) then sets how much of that part's update is added back.};
+  \end{scope}
+
+  % --- (b) same action, different state
+  \begin{scope}[shift={(96,-412)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (0,4) {(b) Same action, different state $\Rightarrow$
+      different change};
+    \newcommand{\tee}[3]{% x, y, style
+      \draw[#3] (#1-5,#2) rectangle ++(10,2.5); \draw[#3] (#1-1.25,#2) rectangle ++(2.5,-7);}
+    % scene 1: pusher touches the T
+    \draw[gray] (0,-30) rectangle (40,-2);
+    \tee{20}{-10}{dashed, unused}\tee{27}{-10}{thick, fill=fixed}
+    \draw[dashed, unused] (17.3,-14) circle (1.6); \fill[loop] (24.3,-14) circle (1.6);
+    \draw[-{Stealth}, loop, thick] (10,-26) -- node[below, font=\sffamily\scriptsize] {push right} (20,-26);
+    \node[font=\sffamily\scriptsize, align=center, text width=40mm] at (20,-34) {touching: pusher \emph{and}
+      T move};
+    % scene 2: pusher far away
+    \draw[gray] (48,-30) rectangle (88,-2);
+    \tee{76}{-10}{thick, fill=fixed}
+    \draw[dashed, unused] (54,-20) circle (1.6); \fill[loop] (61,-20) circle (1.6);
+    \draw[-{Stealth}, loop, thick] (58,-26) -- node[below, font=\sffamily\scriptsize] {push right} (68,-26);
+    \node[font=\sffamily\scriptsize, align=center, text width=40mm] at (68,-34) {far away: only the pusher
+      moves};
+    \node[font=\sffamily\footnotesize, anchor=north west, align=left, text width=88mm] at (0,-39)
+      {So $\hat z_{t+1}-z_t$ cannot be one fixed vector per action: the change depends on $z_t$ and $c_t$
+      \emph{together}. Letting $c_t$ reshape $z_t$'s numbers (instead of adding to them) is what lets the
+      network learn ``this action does X \emph{in this state}''. Dashed = before, solid = after.};
+  \end{scope}
+
+  % --- (c) putting it together
+  \node[anchor=north west, align=left, text width=74mm, font=\sffamily\footnotesize] at (198,-420) {
+    \textbf{(c) How $z_t$ and $c_t$ together become $\hat z_{t+1}$}\\[2pt]
+    1.\ $z_t$ (plus a learned position vector $p_t$) is the token: \emph{what the scene is}.\\[1pt]
+    2.\ $c_t$ never mixes into the token directly. It sets scale, shift and gate twice per block
+    (before attention, before the MLP), in each of 6 blocks: 36 dial settings, each 192 numbers.\\[1pt]
+    3.\ Attention lets token $t$ read tokens $1..t$, each tuned by its own action, so earlier motion
+    counts too.\\[1pt]
+    4.\ After the last block: a plain LayerNorm and the predictor projector. The output at position $t$
+    \emph{is} the guess $\hat z_{t+1}$; there is no sampling and nothing to choose.\\[1pt]
+    5.\ At the start every gate is 0, so each block passes its token through unchanged. The network then
+    learns how much each action should matter.};
+  \node[font=\sffamily\scriptsize, text=note, anchor=north west, text width=270mm] at (-14,-484)
+    {Code details (\texttt{le-wm/module.py}): $c$ goes through one shared linear map (\texttt{cond\_proj},
+    identity when widths match) before the blocks; each block has its own SiLU$\to$Linear($192\to6{\times}192$)
+    with weight and bias set to 0, split as shift, scale, gate for attention, then for the MLP. The LayerNorms
+    before the dials have no learned scale of their own (the action supplies it). Attention and MLP each also
+    start with their own ordinary LayerNorm. The causal mask is \texttt{is\_causal=True} in
+    \texttt{scaled\_dot\_product\_attention}.};
+  \end{scope}
+
+  % =====================================================================
+  % C. CODE MAP: the PyTorch code of github.com/lucas-maes/le-wm (main), drawn.
+  % Files read: train.py, jepa.py, module.py, utils.py, eval.py, config/train/{lewm,model/lewm,data/pusht}.yaml,
+  % config/eval/{pusht,solver/cem}.yaml; stable-worldmodel planning/solver/cem.py.
+  % Not read: stable_pretraining vit_hf internals, stable_worldmodel WorldModelPolicy / warm start.
+  % =====================================================================
+  \newcommand{\cg}[1]{\\[1pt]{\color{eng}\itshape\scriptsize #1}}
+  \tikzset{tb/.style={draw, rounded corners=2pt, align=center, font=\sffamily\scriptsize, inner sep=1.5pt,
+      minimum height=9mm, text width=#1}, tb/.default=24mm,
+    cfr/.style={draw=iocol, thick, rounded corners=4pt},
+    ctl/.style={font=\sffamily\footnotesize\bfseries, text=iocol, anchor=north west, align=left, text width=280mm},
+    sub/.style={draw=loop, very thick}}
+  \node[title] at (-14,-570) {C. Code map: the PyTorch code, drawn};
+  \node[intro] at (-14,-578) {Plain English: the real code of \texttt{le-wm}, one frame per function, boxes in the
+    order the code runs. Typewriter text is code as written; the green line under each box says what it does.
+    A red-bordered box is drawn in its own frame (named in the box). AdaLN, ``projector'' and the like are not single
+    PyTorch calls: their frames show what builds them.};
+
+  % ---------------- C1: training step
+  \draw[cfr] (-14,-588) rectangle (274,-652);
+  \node[ctl] at (-12,-589) {C1 · \texttt{lejepa\_forward(self, batch)} in \texttt{train.py}: one training step
+    {\mdseries\color{note}(Steps 1--12)}};
+  \def\yc{-608}
+  \node[tb, fill=white] (B1) at (-2,\yc) {\texttt{batch}\\pixels (B,4,3,224,224)\\action (B,4,10)\cg{4 frames and
+    their actions per clip}};
+  \node[tb, fill=fixed] (B2) at (27,\yc) {\texttt{torch.nan\_to\_num}\\\texttt{(action, 0.0)}\cg{missing actions
+    become 0}};
+  \node[tb, fill=learn, sub, text width=22mm] (B3) at (55,\yc) {\texttt{self.model}\\\texttt{.encode(batch)}\\(frame
+    C2)\cg{images and actions to vectors}};
+  \node[vec=14mm] (Bact) at (82,-601) {\scriptsize act\_emb};
+  \node[vec=14mm] (Bemb) at (82,-615) {\scriptsize emb};
+  \node[tb, fill=fixed, text width=34mm] (B4) at (116,\yc) {\texttt{ctx\_emb = emb[:, :3]}\\\texttt{ctx\_act =
+    act\_emb[:, :3]}\\\texttt{tgt\_emb = emb[:, 1:]}\cg{frames 1--3 and actions 1--3 go in; frames 2--4 are the
+    targets}};
+  \node[tb, fill=learn, sub, text width=26mm] (B5) at (154,\yc) {\texttt{self.model.predict}\\\texttt{(ctx\_emb,
+    ctx\_act)}\\(frame C3)\cg{3 guesses (B,3,192)}};
+  \node[tb, fill=lossc, text width=28mm] (B6) at (188,\yc) {\texttt{(pred\_emb - tgt\_emb)}\\\texttt{.pow(2).mean()}%
+    \cg{prediction loss: mean over every number}};
+  \node[tb, fill=lossc, text width=34mm] (B7) at (234,\yc) {\texttt{loss = pred\_loss}\\\texttt{+ 0.09 *
+    sigreg\_loss}\cg{one number; Lightning then calls backward and an AdamW step}};
+  \node[tb, fill=lossc, sub, text width=46mm] (B8) at (116,-634) {\texttt{self.sigreg(emb.transpose(0, 1))}\\(frame
+    C4)\cg{all 4 frames' vectors, time first: (4,B,192)}};
+  \draw[arr] (B1) -- (B2); \draw[arr] (B2) -- (B3);
+  \draw[arr] (B3.east |- Bact) -- (Bact); \draw[arr] (B3.east |- Bemb) -- (Bemb);
+  \draw[arr] (Bact) -- (B4.west |- Bact); \draw[arr] (Bemb) -- (B4.west |- Bemb);
+  \draw[arr] (Bemb.south) |- (B8.west);
+  \draw[arr] (B4) -- node[lbl, above=1pt] {\scriptsize ctx} (B5);
+  \draw[arr] (B5) -- (B6);
+  \draw[arr] (B4.north) -- ++(0,2) -| node[lbl, pos=0.3, above] {\scriptsize \texttt{tgt\_emb}} (B6.north);
+  \draw[arr] (B6) -- node[lbl, above=1pt] {\scriptsize \texttt{pred\_loss}} (B7);
+  \draw[arr] (B8.east) -| node[lbl, pos=0.25, above] {\scriptsize \texttt{sigreg\_loss}} (B7.south);
+  \node[font=\sffamily\scriptsize, text=note, anchor=north west, text width=128mm] at (142,-639) {Trainer: AdamW,
+    lr $5\cdot10^{-5}$, weight decay $10^{-3}$, linear warm-up then cosine schedule, bf16, gradient clipping 1.0,
+    batch 128, 100 epochs. Nothing is detached: the gradient also flows through \texttt{tgt\_emb}. The paper says
+    $\lambda=0.1$; the released config uses 0.09.};
+
+  % ---------------- C2: encode
+  \draw[cfr] (-14,-658) rectangle (274,-716);
+  \node[ctl] at (-12,-659) {C2 · \texttt{JEPA.encode(info)} $\to$ \texttt{info} with \texttt{emb},
+    \texttt{act\_emb} {\mdseries\color{note}(Steps 2--6)}};
+  \def\yd{-677}
+  \node[tb, fill=white] (D1) at (-2,\yd) {\texttt{info['pixels']}\\(B,T,3,224,224)\cg{ImageNet-normalised
+    images}};
+  \node[tb, fill=fixed, text width=27mm] (D2) at (28,\yd) {\texttt{.float()}, then\\\texttt{rearrange(}\\\texttt{'b t
+    ... -> (b t) ...')}\cg{all frames of all clips in one stack}};
+  \node[tb, fill=learn, text width=42mm] (D3) at (66,\yd) {\texttt{self.encoder(pixels,}\\\texttt{interpolate\_pos\_encoding=True)}\\=
+    \texttt{vit\_hf(size='tiny',}\\\texttt{patch\_size=14, pretrained=False)}\cg{a ViT-Tiny trained from scratch}};
+  \node[tb, fill=fixed] (D4) at (104,\yd) {\texttt{.last\_hidden\_state}\\\texttt{[:, 0]}\cg{keep the [CLS] token:
+    192 numbers}};
+  \node[tb, fill=learn, text width=40mm] (D5) at (141,\yd) {\texttt{self.projector}: \texttt{MLP}\\\texttt{nn.Linear(192,
+    2048)}\\$\to$ \texttt{nn.BatchNorm1d(2048)}\\$\to$ \texttt{nn.GELU} $\to$ \texttt{nn.Linear(2048, 192)}\cg{BatchNorm
+    lets SIGReg shape the cloud}};
+  \node[tb, fill=fixed, text width=26mm] (D6) at (182,\yd) {\texttt{rearrange(}\\\texttt{'(b t) d -> b t d')}\cg{back
+    into clips}};
+  \node[vec=14mm] (D7) at (209,\yd) {\scriptsize emb};
+  \foreach \a/\b in {D1/D2,D2/D3,D3/D4,D4/D5,D5/D6,D6/D7} \draw[arr] (\a) -- (\b);
+  \def\ye{-704}
+  \node[tb, fill=white] (E1) at (-2,\ye) {\texttt{info['action']}\\(B,T,10)\cg{5 commands $\times$ 2 numbers}};
+  \node[tb, fill=learn, text width=150mm] (E2) at (100,\ye) {\texttt{self.action\_encoder}: \texttt{Embedder}:\quad
+    permute $\to$ \texttt{nn.Conv1d(10, 10, kernel\_size=1)} $\to$ permute $\to$ \texttt{nn.Linear(10, 768)} $\to$
+    \texttt{nn.SiLU} $\to$ \texttt{nn.Linear(768, 192)}\cg{the same small network on each action block on its own}};
+  \node[vec=14mm] (E3) at (191,\ye) {\scriptsize act\_emb};
+  \draw[arr] (E1) -- (E2); \draw[arr] (E2) -- (E3);
+  \node[font=\sffamily\scriptsize, text=note, anchor=west, text width=50mm] at (220,-690) {Encoder internals (layers,
+    heads, norms) come from \texttt{stable\_pretraining}'s \texttt{vit\_hf}: not read. Action width $=$ frameskip 5
+    $\times$ action dim 2 $=$ 10 (Push-T).};
+
+  % ---------------- C3: predict
+  \draw[cfr] (-14,-722) rectangle (274,-834);
+  \node[ctl] at (-12,-723) {C3 · \texttt{JEPA.predict(emb, act\_emb)} $\to$ \texttt{preds}: \texttt{ARPredictor.forward(x,
+    c)}, then \texttt{pred\_proj} {\mdseries\color{note}(Steps 7--8, panel A2)}};
+  \def\yq{-741}
+  \node[vec=10mm] (Qz) at (-7,\yq) {$z$};
+  \node[tb, fill=learn, text width=25mm] (Qpos) at (18,\yq) {\texttt{x = x + self.}\\\texttt{pos\_embedding[:, :T]}\cg{add
+    slot vectors $p_t$ (1,3,192)}};
+  \node[tb, fill=fixed, text width=20mm] (Qdo) at (45,\yq) {\texttt{nn.Dropout(0.0)}\cg{rate 0: does nothing}};
+  \node[tb, fill=fixed, text width=22mm] (Qin) at (69,\yq) {\texttt{input\_proj}:\\\texttt{nn.Identity}\cg{widths
+    match: nothing}};
+  \node[tb, fill=learn, sub, text width=26mm] (Qblk) at (100,\yq) {\textbf{6 $\times$ \texttt{ConditionalBlock}}\\(frame
+    below)\cg{the action-tuned layers}};
+  \node[tb, fill=learn, text width=23mm] (Qnorm) at (131,\yq) {\texttt{norm}:\\\texttt{nn.LayerNorm(192)}\cg{tidy the
+    final tokens}};
+  \node[tb, fill=fixed, text width=22mm] (Qout) at (158,\yq) {\texttt{output\_proj}:\\\texttt{nn.Identity}\cg{nothing}};
+  \node[tb, fill=learn, text width=34mm] (Qpp) at (193,\yq) {\texttt{rearrange('b t d -> (b t) d')}\\$\to$
+    \texttt{pred\_proj}: same MLP as the projector\cg{back into the encoder's space}};
+  \node[vec=12mm] (Qzh) at (226,\yq) {$\hat z$};
+  \foreach \a/\b in {Qz/Qpos,Qpos/Qdo,Qdo/Qin,Qin/Qblk,Qblk/Qnorm,Qnorm/Qout,Qout/Qpp,Qpp/Qzh} \draw[arr] (\a) -- (\b);
+  \node (Qc) at (48,-757) {$c$};
+  \node[tb, fill=fixed, text width=30mm, minimum height=6mm] (Qcp) at (73,-757) {\texttt{cond\_proj}:
+    \texttt{nn.Identity}};
+  \draw[arr] (Qc) -- (Qcp); \draw[arr, loop] (Qcp.east) -| node[lbl, pos=0.75, right, text=loop] {\scriptsize
+    same $c$ to every block} (Qblk.south);
+  \node[font=\sffamily\scriptsize, text=note, anchor=west, text width=40mm] at (234,-741) {sizes: $z$, $c$
+    (B,3,192); 6 blocks, 16 heads $\times$ 64, MLP width 2048, dropout 0.1.};
+
+  % ConditionalBlock frame
+  \draw[loop, thick, rounded corners=4pt] (-12,-764) rectangle (272,-826);
+  \node[font=\sffamily\footnotesize\bfseries, text=loop, anchor=north west] at (-10,-765)
+    {\texttt{ConditionalBlock.forward(x, c)}: one of the 6 (this is ``AdaLN-zero'')};
+  \node (Rc) at (-6,-777) {$c$};
+  \node[tb, fill=fixed, text width=14mm, minimum height=7mm] (Rsilu) at (12,-777) {\texttt{nn.SiLU}\cg{smooth ReLU}};
+  \node[tb, fill=learn, text width=36mm, minimum height=7mm] (Rlin) at (45,-777) {\texttt{adaLN\_modulation}:
+    \texttt{nn.Linear(192, 6$\cdot$192)}\cg{weight and bias start at 0}};
+  \node[tb, fill=fixed, text width=22mm, minimum height=7mm] (Rch) at (82,-777) {\texttt{.chunk(6, dim=-1)}\cg{6
+    dials of 192}};
+  \draw[arr] (Rc) -- (Rsilu); \draw[arr] (Rsilu) -- (Rlin); \draw[arr] (Rlin) -- (Rch);
+  \draw[thick, loop] (Rch.south) -- (82,-786); \draw[thick, loop] (40,-786) -- (210,-786);
+  \def\yb{-801}
+  \node[vec=10mm] (Rx) at (-6,\yb) {$x$};
+  \node[tb, fill=fixed, text width=22mm] (Rn1) at (14,\yb) {\texttt{norm1}: \texttt{nn.}\\\texttt{LayerNorm} (no
+    affine)\cg{mean 0, spread 1}};
+  \node[tb, fill=lossc!40, text width=22mm] (Rm1) at (40,\yb) {\texttt{x*(1+scale)}\\\texttt{+shift}\cg{action
+    stretches and moves}};
+  \node[tb, fill=learn, text width=37mm] (Rat) at (72,\yb) {\texttt{attn}: \texttt{nn.LayerNorm} $\to$
+    \texttt{nn.Linear} (q,k,v)\\$\to$ \texttt{F.scaled\_dot\_product}\\\texttt{\_attention(is\_causal=True)}\\$\to$
+    \texttt{nn.Linear}\cg{each token reads tokens $1..t$}};
+  \node[tb, fill=lossc!40, text width=12mm] (Rg1) at (99,\yb) {\texttt{gate *}\cg{keep how much}};
+  \node[draw, circle, inner sep=1pt] (Rp1) at (112,\yb) {$+$};
+  \node[tb, fill=fixed, text width=22mm] (Rn2) at (128,\yb) {\texttt{norm2}: \texttt{nn.}\\\texttt{LayerNorm} (no
+    affine)\cg{mean 0, spread 1}};
+  \node[tb, fill=lossc!40, text width=22mm] (Rm2) at (154,\yb) {\texttt{x*(1+scale)}\\\texttt{+shift}\cg{action
+    stretches and moves}};
+  \node[tb, fill=learn, text width=28mm] (Rff) at (185,\yb) {\texttt{mlp}: \texttt{nn.LayerNorm} $\to$
+    \texttt{nn.Linear(192, 2048)} $\to$ \texttt{nn.GELU} $\to$ \texttt{nn.Linear(2048, 192)}\cg{reworks each token
+    alone}};
+  \node[tb, fill=lossc!40, text width=12mm] (Rg2) at (210,\yb) {\texttt{gate *}\cg{keep how much}};
+  \node[draw, circle, inner sep=1pt] (Rp2) at (223,\yb) {$+$};
+  \node[vec=10mm] (Rxo) at (237,\yb) {$x'$};
+  \foreach \a/\b in {Rx/Rn1,Rn1/Rm1,Rm1/Rat,Rat/Rg1,Rg1/Rp1,Rp1/Rn2,Rn2/Rm2,Rm2/Rff,Rff/Rg2,Rg2/Rp2,Rp2/Rxo}
+    \draw[arr] (\a) -- (\b);
+  \foreach \n/\l in {Rm1/{shift\_msa, scale\_msa},Rg1/{gate\_msa},Rm2/{shift\_mlp, scale\_mlp},Rg2/{gate\_mlp}}
+    \draw[arr, loop] (\n.north |- 0,-786) -- node[lbl, pos=0.45, text=loop, font=\ttfamily\tiny] {\l} (\n.north);
+  \draw[arr] (-1,\yb) -- (-1,-820) -| node[lbl, pos=0.25] {\scriptsize residual: \texttt{x = x + \dots}} (Rp1.south);
+  \draw[arr] (118,\yb) -- (118,-820) -| node[lbl, pos=0.25] {\scriptsize residual} (Rp2.south);
+  \node[font=\sffamily\scriptsize, text=note, anchor=west, text width=24mm] at (244,-801) {\texttt{attn} and
+    \texttt{mlp} each start with their own \texttt{nn.LayerNorm}: two norms in a row. \texttt{to\_qkv} has no
+    bias.};
+
+  % ---------------- C4: SIGReg
+  \draw[cfr] (-14,-840) rectangle (274,-874);
+  \node[ctl] at (-12,-841) {C4 · \texttt{SIGReg.forward(proj)} $\to$ one number {\mdseries\color{note}(Step 11;
+    \texttt{knots=17}, \texttt{num\_proj=1024})}};
+  \def\yf{-859}
+  \node[tb, fill=white, text width=20mm] (F0) at (0,\yf) {\texttt{proj}: (4,B,192)\cg{frame vectors, time first}};
+  \node[tb, fill=fixed, text width=34mm] (F1) at (34,\yf) {\texttt{A = torch.randn(192, 1024)}\\\texttt{A =
+    A / A.norm(dim=0)}\cg{1024 random unit directions, new every call}};
+  \node[tb, fill=lossc, text width=32mm] (F2) at (74,\yf) {\texttt{x\_t = (proj @ A)}\\\texttt{.unsqueeze(-1) *
+    self.t}\cg{shadows $\times$ 17 points $t$: (4,B,1024,17)}};
+  \node[tb, fill=lossc, text width=36mm] (F3) at (114,\yf) {\texttt{err = (x\_t.cos().mean(-3)}\\\texttt{-
+    self.phi)**2 +}\\\texttt{x\_t.sin().mean(-3)**2}\cg{fingerprint gap, batch-averaged: (4,1024,17)}};
+  \node[tb, fill=lossc, text width=32mm] (F4) at (156,\yf) {\texttt{stat = (err @ self.weights)}\\\texttt{* B}\cg{sum
+    over $t$, scale by batch: (4,1024)}};
+  \node[tb, fill=lossc, text width=16mm] (F5) at (186,\yf) {\texttt{stat.mean()}\cg{one number}};
+  \foreach \a/\b in {F0/F1,F1/F2,F2/F3,F3/F4,F4/F5} \draw[arr] (\a) -- (\b);
+  \node[font=\sffamily\scriptsize, text=note, anchor=west, text width=72mm] at (198,\yf) {fixed buffers:
+    \texttt{t = linspace(0, 3, 17)}; \texttt{phi = exp(-t**2 / 2)} (the bell curve's fingerprint);
+    \texttt{weights} = trapezoid rule $\times$ \texttt{phi}.};
+
+  % ---------------- C5: planning code
+  \draw[cfr] (-14,-880) rectangle (274,-964);
+  \node[ctl] at (-12,-881) {C5 · Planning: \texttt{CEMSolver.solve} $\to$ \texttt{JEPA.get\_cost} $\to$
+    \texttt{JEPA.rollout} {\mdseries\color{note}(panel B; everything under \texttt{@torch.inference\_mode()}, model in
+    \texttt{.eval()} with \texttt{requires\_grad\_(False)})}};
+  \def\yg{-898}
+  \node[font=\sffamily\scriptsize\bfseries, anchor=west, text=iocol] at (-13,-889) {\texttt{solve}};
+  \node[tb, fill=white, text width=20mm] (G0) at (0,\yg) {\texttt{mean}; \texttt{var = 1}\cg{search start (warm
+    start not read)}};
+  \node[tb, fill=fixed, text width=28mm] (G1) at (32,\yg) {\texttt{cand = torch.randn(}\\\texttt{1, 300, 5, 10)}\\\texttt{*
+    var + mean}\cg{300 random plans}};
+  \node[tb, fill=fixed, text width=22mm] (G2) at (64,\yg) {\texttt{cand[:, 0] = mean}\cg{always try the current
+    best}};
+  \node[tb, fill=lossc, sub, text width=27mm] (G3) at (96,\yg) {\texttt{self.cost.get\_cost}\\\texttt{(info, cand)}
+    (row 2)\cg{one cost per plan (1,300)}};
+  \node[tb, fill=fixed, text width=28mm] (G4) at (130,\yg) {\texttt{torch.topk(costs, k=30,}\\\texttt{largest=False)}\cg{the
+    30 cheapest plans}};
+  \node[tb, fill=fixed, text width=30mm] (G5) at (166,\yg) {\texttt{mean = top.mean(1)}\\\texttt{var = top.std(1)}\cg{refit
+    the search}};
+  \node[tb, fill=white, draw=loop, text width=40mm] (G6) at (226,\yg) {\texttt{outputs['actions'] = mean}\cg{5 action
+    blocks to the robot; all 5 are run, then it replans}};
+  \foreach \a/\b in {G0/G1,G1/G2,G2/G3,G3/G4,G4/G5} \draw[arr] (\a) -- (\b);
+  \draw[arr, loop] (G5) -- node[lbl, above=1pt, text=loop] {\scriptsize after 30} (G6);
+  \draw[arr, loop] (G5.south) -- ++(0,-2) -| node[lbl, pos=0.25, below, text=loop] {\scriptsize repeat: 30 rounds
+    (\texttt{n\_steps})} (G1.south);
+  \def\yh{-922}
+  \node[font=\sffamily\scriptsize\bfseries, anchor=west, text=iocol] at (-13,-913) {\texttt{get\_cost}};
+  \node[tb, fill=learn, sub, text width=30mm] (H1) at (14,\yh) {\texttt{self.encode(goal)}\\(frame C2)\cg{goal image
+    to $z_g$}};
+  \node[tb, fill=learn, sub, text width=30mm] (H2) at (56,\yh) {\texttt{self.rollout(info, cand)}\\(row 3)\cg{imagine
+    every plan}};
+  \node[tb, fill=lossc, text width=58mm] (H3) at (120,\yh) {\texttt{F.mse\_loss(pred\_emb[..., -1:, :],}\\\texttt{goal\_emb[...,
+    -1:, :].detach(), reduction='none')}\\\texttt{.sum(...)}\cg{only the last imagined vector vs the goal}};
+  \node[tb, fill=white, text width=30mm] (H4) at (184,\yh) {\texttt{costs} (1,300)\cg{returned to \texttt{solve}}};
+  \foreach \a/\b in {H1/H2,H2/H3,H3/H4} \draw[arr] (\a) -- (\b);
+  \def\yi{-947}
+  \node[font=\sffamily\scriptsize\bfseries, anchor=west, text=iocol] at (-13,-938) {\texttt{rollout}};
+  \node[tb, fill=learn, text width=26mm] (I1) at (12,\yi) {\texttt{emb = encode(now)}\\repeated $\times$300\cg{start
+    from the real image}};
+  \node[tb, fill=learn, text width=34mm] (I2) at (46,\yi) {\texttt{act\_emb =}\\\texttt{self.action\_encoder(act)}\cg{embed
+    the actions so far}};
+  \node[tb, fill=fixed, text width=30mm] (I3) at (81,\yi) {\texttt{emb[:, -3:]},\\\texttt{act\_emb[:, -3:]}\cg{last 3
+    vectors and actions only}};
+  \node[tb, fill=learn, sub, text width=30mm] (I4) at (117,\yi) {\texttt{self.predict(...)[:, -1:]}\\(frame C3)\cg{keep
+    only the newest guess}};
+  \node[tb, fill=fixed, text width=38mm] (I5) at (159,\yi) {\texttt{emb = cat([emb, pred])}\\\texttt{act = cat([act,
+    next block])}\cg{append and slide the window}};
+  \node[tb, fill=white, text width=30mm] (I6) at (214,\yi) {imagined vectors\cg{to the cost in row 2}};
+  \foreach \a/\b in {I1/I2,I2/I3,I3/I4,I4/I5} \draw[arr] (\a) -- (\b);
+  \draw[arr] (I5) -- node[lbl, above=1pt] {\scriptsize after 5} (I6);
+  \draw[arr, loop] (I5.south) -- ++(0,-2) -| node[lbl, pos=0.25, below, text=loop] {\scriptsize repeat for each
+    planned block} (I2.south);
+
+  % =====================================================================
+  % B. PLANNING
+  % =====================================================================
+  \begin{scope}[yshift=-984mm]
+  \node[title] at (-14,10) {B. Planning: all networks frozen, step by step};
+  \node[intro] at (-14,3) {Plain English: to reach a goal picture, imagine many random action plans with the
+    predictor, score each by how close its imagined end is to the goal, keep the best ones, aim new guesses
+    around them, repeat; then let the real robot do the best plan and start over. Code: C5.};
+
+  % B1/B2: encode now and goal
+  \node[stp] at (-14,-14) {\textbf{Step 1 · Encode the current image}\eng{same encoder + projector as in
+    training}};
+  \node[img] (on) at (52,-14) {$o_1$\\[-1pt]{\footnotesize image now}};
+  \node[ln=28mm] (en) at (92,-14) {Encoder + Projector\io{image}{vector $z_1$}};
+  \node[vec] (zn) at (128,-14) {$z_1$};
+  \draw[arr] (on) -- (en); \draw[arr] (en) -- (zn);
+  \node[specnode] at (208,-14) {\spec{The code encodes every recent frame it is given; the predictor then keeps
+    a sliding window of the last 3 vectors.}};
+
+  \node[stp] at (-14,-34) {\textbf{Step 2 · Encode the goal image}\eng{a photo of what success looks
+    like}};
+  \node[img] (og) at (52,-34) {$o_g$\\[-1pt]{\footnotesize goal image}};
+  \node[ln=28mm] (eg) at (92,-34) {Encoder + Projector\io{goal image}{vector $z_g$}};
+  \node[vec] (zg) at (128,-34) {$z_g$};
+  \draw[arr] (og) -- (eg); \draw[arr] (eg) -- (zg);
+
+  % B3: init
+  \node[stp] at (-14,-54) {\textbf{Step 3 · Start the search}\eng{no idea yet: guesses centred on zero}};
+  \node[fx=60mm] (init) at (128,-54) {$\mu = 0,\ \sigma = 1$ for every number of the 5 action blocks\io{nothing}{$\mu,\sigma$, 50 numbers each}};
+  \node[specnode] at (208,-54) {\spec{Plan length $H{=}5$ blocks = 25 env steps. Push-T: $5\times10 = 50$
+    numbers per plan.}};
+
+  % B4: sample
+  \node[stp] at (-14,-72) {\textbf{Step 4 · Draw 300 random plans}\eng{each plan = 5 action blocks}};
+  \node[fx=156mm] (samp) at (136,-72) {sample 300 plans $(a_1,\dots,a_5) \sim \mathcal N(\mu,\sigma^2)$\io{$\mu,\sigma$}{300 plans (300,5,10)}};
+  \draw[arr] (init) -- (samp);
+
+  % B5: rollout chain
+  \node[stp] at (-14,-98) {\textbf{Step 5 · Imagine each plan}\eng{feed each guess back in as the next input
+    (``autoregressive''); all 300 plans run in parallel}};
+  \node[vec=12mm] (r0) at (58,-100) {$z_1$};
+  \foreach \k in {1,...,5}{
+    \pgfmathsetmacro{\px}{58+\k*34-17}\pgfmathsetmacro{\vx}{58+\k*34}
+    \node[ln=7mm, minimum height=7mm, inner sep=1pt] (P\k) at (\px,-100) {\footnotesize P};
+    \node[vec=12mm] (r\k) at (\vx,-100) {$\hat z_{\the\numexpr\k+1\relax}$};
+    \draw[arr] (P\k) -- (r\k);
+    \node[font=\sffamily\footnotesize] (ak\k) at (\px,-86) {$a_{\k}$};
+    \draw[thin arr] (samp.south -| ak\k) -- (ak\k);
+    \draw[thin arr] (ak\k) -- (P\k);}
+  \foreach \k/\j in {1/0,2/1,3/2,4/3,5/4} \draw[arr] (r\j) -- (P\k);
+  \node[font=\sffamily\footnotesize\itshape, text=eng, anchor=north west, text width=150mm] at (47,-106)
+    {P = the trained Action embedder + Predictor + pred.\ projector, frozen.\\{\color{iocol}\upshape\scriptsize P\quad in: the
+    last 3 vectors (real or guessed) and their action blocks $\to$ out: the next vector}};
+
+  % B6: cost
+  \node[stp] at (-14,-124) {\textbf{Step 6 · Score each plan}\eng{only the final imagined vector counts}};
+  \node[ls=44mm] (cost) at (228,-124) {cost $= \lVert \hat z_6 - z_g\rVert^2$\\
+    {\footnotesize summed over 192 numbers}\io{$\hat z_6$, $z_g$}{one cost per plan}};
+  \draw[arr] (r5) -- (r5 |- cost.north);
+  \draw[arr] (zg) -- (262,-34) |- (cost.east);
+
+  % B7: elites
+  \node[stp] at (-14,-142) {\textbf{Step 7 · Keep the best 30}\eng{move the guessing distribution towards
+    the winners}};
+  \node[fx=110mm] (elite) at (128,-142) {sort the 300 costs, keep the 30 lowest (``elites'');\\
+    $\mu \leftarrow$ mean of the elites, $\sigma \leftarrow$ their spread\io{300 plans and costs}{new $\mu,\sigma$}};
+  \draw[arr] (cost.south) |- (elite.east);
+
+  % B8: repeat
+  \node[stp] at (-14,-158) {\textbf{Step 8 · Repeat Steps 4--7}\eng{30 rounds (Push-T), 10 elsewhere}};
+  \draw[arr, loop] (elite.west) -- (40,-142) |- node[lbl, pos=0.15, right, text=loop] {repeat} (samp.west);
+
+  % B9: act
+  \node[stp] at (-14,-176) {\textbf{Step 9 · Act, then start over}\eng{the robot does the whole plan, takes a
+    new picture, back to Step 1 (MPC)}};
+  \node[box=110mm, draw=loop, text=loop] (act) at (128,-176) {final plan $= \mu$ (5 blocks); the robot
+    executes all 25 env steps, then replans\io{final $\mu$}{25 robot commands}};
+  \draw[arr, loop] (elite) -- node[lbl, right] {after the last round} (act);
+  \draw[arr, loop, dashed] (act.east) -- (272,-176) |- node[lbl, pos=0.75, above] {new image} (52,-5)
+    -- (on.north);
+
+  % symbol key + legend
+  \node[draw, rounded corners=3pt, align=left, text width=120mm, font=\sffamily\footnotesize, anchor=north west]
+    (key) at (-14,-192) {\textbf{What the symbols mean}\\[2pt]
+    $o_t$ camera image at time $t$ \quad $z_t$ its 192-number vector \quad $\hat z_t$ a guessed vector\\
+    $z_{1:4}$ the list $z_1..z_4$ \quad $Z$ all vectors of the batch, used by SIGReg\\
+    $a_t$ action block between images $t$ and $t{+}1$ \quad $c_t$ embedded action ($a_t$ after the action embedder)\\
+    $p_t$ learned position vector of slot $t$ in the predictor's window, added to $z_t$\\
+    $B{=}128$ batch \quad $T{=}4$ clip length \quad $N{=}3$ history window \quad $d{=}192$ vector size\\
+    $H{=}5$ plan length \quad $\lambda{=}0.1$ SIGReg weight \quad $\mu,\sigma$ centre and spread of the
+    plan guesses};
+  \node[ln=18mm, minimum height=5mm, anchor=north west] (L1) at (116,-192) {trained};
+  \node[fx=18mm, minimum height=5mm, right=3mm of L1] (L2) {not learned};
+  \node[ls=18mm, minimum height=5mm, right=3mm of L2] (L3) {loss / cost};
+  \node[vec=14mm, below=3mm of L1.south west, anchor=north west] (L4) {};
+  \node[right=1mm of L4, font=\sffamily\footnotesize] {vector (192 numbers)};
+  \node[below=3mm of L4.south west, anchor=north west, font=\sffamily\footnotesize\itshape, text=eng]
+    {green italics = plain English\\[2pt]{\color{iocol}\upshape in: \dots\ $\to$ out: \dots} = a module's inputs and outputs};
+  \node[font=\sffamily\footnotesize\itshape, text=note, anchor=north west, text width=150mm] at (116,-218)
+    {Source: Maes et al.\ 2026 (arXiv 2603.19312), Sec.~3, App.~A, B, D, Alg.~3; code
+    \texttt{lucas-maes/le-wm} (\texttt{train.py}, \texttt{jepa.py}, \texttt{module.py}). Sizes are the
+    Push-T setting.};
+  % =====================================================================
+  % GLOSSARY
+  % =====================================================================
+  \node[title] at (-14,-246) {Glossary: every term used above, in plain words};
+
+  % (i) attention with causal mask
+  \begin{scope}[shift={(-4,-290)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (-8,36) {(i) Attention, with the causal mask};
+    \foreach \j in {1,...,4} \node[draw, circle, minimum size=7mm, fill=white] (tk\j) at (\j*14-14,0)
+      {\footnotesize $x_{\j}$};
+    \node[draw, circle, minimum size=7mm, fill=learn] (tout) at (28,24) {\footnotesize $x'_3$};
+    \draw[line width=0.5pt] (tk1) -- node[lbl, pos=0.45] {0.1} (tout);
+    \draw[line width=1.4pt] (tk2) -- node[lbl, pos=0.45] {0.3} (tout);
+    \draw[line width=2.4pt] (tk3) -- node[lbl, pos=0.5, right] {0.6} (tout);
+    \draw[dashed, unused] (tk4) -- node[pos=0.5, text=loop, font=\sffamily\bfseries] {$\times$} (tout);
+    \node[font=\sffamily\scriptsize, text=loop, anchor=west] at (44,6) {future: masked};
+    \node[font=\sffamily\footnotesize, anchor=north west, align=left, text width=78mm] at (-8,-6)
+      {Token 3's new value is a weighted mix of tokens 1--3. Weights $=$ softmax of (token 3's
+      \emph{query}) $\cdot$ (each token's \emph{key}); the mix is of their \emph{values}. Query, key, value
+      are three linear maps of each token. The causal mask sets the weight of later tokens to 0.};
+  \end{scope}
+
+  % (ii) AdaLN-zero block
+  \begin{scope}[shift={(118,-256)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (-24,2) {(ii) One predictor block with
+      AdaLN-zero};
+    \node (bh) at (0,-6) {\footnotesize tokens $h$ in};
+    \node[box=30mm, minimum height=6mm] (bln) at (0,-15) {\footnotesize LayerNorm};
+    \node[box=30mm, minimum height=6mm, fill=lossc!40] (bmod) at (0,-25) {\footnotesize $\times(1+\text{scale})
+      + \text{shift}$};
+    \node[ln=30mm, minimum height=6mm] (bblk) at (0,-35) {\footnotesize attention (or MLP)};
+    \node[box=30mm, minimum height=6mm, fill=lossc!40] (bgate) at (0,-45) {\footnotesize $\times$ gate};
+    \node[draw, circle, inner sep=1pt] (bplus) at (0,-54) {$+$};
+    \node (bout) at (0,-61) {\footnotesize $h'$ out};
+    \draw[arr] (bh) -- (bln); \draw[arr] (bln) -- (bmod); \draw[arr] (bmod) -- (bblk);
+    \draw[arr] (bblk) -- (bgate); \draw[arr] (bgate) -- (bplus); \draw[arr] (bplus) -- (bout);
+    \draw[arr] (0,-9) -- (-21,-9) |- node[lbl, pos=0.25, left] {skip} (bplus.west);
+    \node (bc) at (44,-6) {\footnotesize action vector $c_t$};
+    \node[ln=24mm, minimum height=6mm] (bcl) at (44,-17) {\footnotesize SiLU $\to$ Linear\\[-2pt]
+      \scriptsize (weights start at 0)};
+    \draw[arr] (bc) -- (bcl);
+    \draw[arr] (bcl.south) |- node[lbl, pos=0.75, above] {\scriptsize scale, shift} (bmod.east);
+    \draw[arr] (bcl.south) ++(4,0) |- node[lbl, pos=0.8, above] {\scriptsize gate} (bgate.east);
+    \node[font=\sffamily\footnotesize, anchor=north west, align=left, text width=80mm] at (-24,-66)
+      {The action decides how each token's numbers are stretched and shifted. Done twice per block
+      (attention part, MLP part). At the start scale $=$ shift $=$ gate $=0$, so the block adds nothing and
+      the network only slowly learns how much the action matters.};
+  \end{scope}
+
+  % (iii) SIGReg shadow
+  \begin{scope}[shift={(214,-278)}]
+    \node[font=\sffamily\footnotesize\bfseries, anchor=west] at (-6,24) {(iii) SIGReg: one ``shadow''};
+    \pgfmathsetseed{5}
+    \foreach \i in {1,...,70} \fill[learn!60!black] ({8+3.0*(rand+rand+rand)},{3.0*(rand+rand+rand)})
+      circle (0.45);
+    \draw[-{Stealth}, thick, loop] (8,0) -- (20,9) node[right, font=\sffamily\scriptsize] {$u$};
+    \draw[arr] (24,0) -- node[lbl, above] {\scriptsize project} (32,0);
+    \foreach \b/\hgt in {-3/2,-2/5,-1/10,0/13,1/9,2/5,3/1}
+      \fill[learn] ({46+3*\b-1.4},-12) rectangle ++(2.8,{\hgt*1.4});
+    \draw[dashed, thick, loop] plot[domain=-3.6:3.6, samples=40] ({46+3*\x},{-12+13*1.4*exp(-\x*\x/2)});
+    \draw (34,-12) -- (58,-12);
+    \node[font=\sffamily\footnotesize, anchor=north west, align=left, text width=62mm] at (-6,-16)
+      {Look at the cloud along one random direction $u$: the 128 numbers $z\cdot u$ form a histogram (bars).
+      Compare it with the standard bell curve $\mathcal N(0,1)$ (dashed). Repeat for 1024 directions.};
+  \end{scope}
+
+  % glossary text, three columns
+  \newcommand{\gl}[2]{\textbf{#1}: #2\\[3pt]}
+  \node[anchor=north west, align=left, text width=90mm, font=\sffamily\footnotesize] at (-14,-352) {
+    \textbf{\small Network building blocks}\\[3pt]
+    \gl{Token}{one vector in a list that a transformer processes (an image patch, or one time step).}
+    \gl{Transformer}{a network for lists of tokens. Each layer: every token updates itself with
+      \emph{attention} (drawing i), then passes through a small MLP. Stacking layers gives depth.}
+    \gl{Heads}{``16 heads'' = 16 attentions run side by side, each free to look for a different relation;
+      their outputs are concatenated.}
+    \gl{Causal mask}{in attention, the weight of every later token is forced to 0, so position $t$ cannot
+      use the future.}
+    \gl{ViT (Vision Transformer)}{a transformer for images: cut the image into square \emph{patches}, turn
+      each into a token with a linear map, run the transformer. ``Tiny'' = the small size (width 192).}
+    \gl{[CLS] token}{an extra learned token added next to the patch tokens. It starts with no image content;
+      after all layers it has gathered a summary of the whole image.}
+    \gl{Position embedding}{a learned vector added to each token saying where (which patch, which time step)
+      it comes from; attention by itself ignores order.}
+    \gl{MLP}{linear map $\to$ nonlinearity $\to$ linear map. \textbf{SiLU}$(x)=x\cdot\text{sigmoid}(x)$, a
+      smooth ReLU.}
+    \gl{Conv1d, kernel 1}{the same linear map applied to each time step on its own; here just a per-step
+      linear layer.}
+    \gl{Residual / skip}{a block's output is \emph{added} to its input (drawing ii), so a block can start by
+      doing nothing.}
+    \gl{AdaLN-zero}{``adaptive LayerNorm'': the scale and shift after LayerNorm come from the action instead
+      of being fixed; ``zero'': they start at 0 (drawing ii).}
+    \gl{GELU}{a smooth ReLU-like nonlinearity, $x\cdot\Phi(x)$ ($\Phi$ = standard normal CDF).}
+    \gl{Dropout}{in training, randomly set 10\% of the numbers to 0 so the network does not lean on any
+      single one; off when planning.}};
+
+  \node[anchor=north west, align=left, text width=90mm, font=\sffamily\footnotesize] at (82,-352) {
+    \textbf{\small Training terms}\\[3pt]
+    \gl{Latent, embedding}{other words for the vectors $z$.}
+    \gl{LayerNorm}{rescales the numbers of each single vector to mean 0, spread 1 (then a learned scale and
+      shift). It pins every vector's size, which (per the paper) stops SIGReg from shaping the cloud; hence
+      the projector.}
+    \gl{BatchNorm}{rescales each number across the batch instead; this leaves the vectors free to form a
+      Gaussian cloud.}
+    \gl{End to end, from scratch}{all parts start random and are trained together; nothing is pretrained or
+      frozen.}
+    \gl{Collapse}{the encoder outputs (nearly) the same vector for every image: prediction becomes trivial and
+      useless (top of the figure).}
+    \gl{EMA target}{a common anti-collapse trick: targets come from a copy of the encoder whose weights are a
+      slow moving average of the real ones. LeWM does not use it.}
+    \gl{Stop-gradient}{another trick: no learning signal flows through the targets. LeWM does not use it.}
+    \gl{Teacher forcing}{in training, each guess starts from real data, never from the model's own earlier
+      guesses; all steps can then be computed in one pass.}
+    \gl{Autoregressive}{generate one step at a time and feed each output back in as input (planning, Step 5).}
+    \gl{AdamW, bf16, gradient clipping}{AdamW: the standard Adam optimiser with weight decay applied
+      separately. bf16: 16-bit floats for speed. Clipping: cap the gradient's size at 1.0 for stability.}
+    \gl{Hyperparameter}{a setting chosen by hand, not learned (here $\lambda$, sizes, number of directions).}};
+
+  \node[anchor=north west, align=left, text width=90mm, font=\sffamily\footnotesize] at (178,-352) {
+    \textbf{\small Statistics behind SIGReg}\\[3pt]
+    \gl{Isotropic Gaussian $\mathcal N(0,I)$}{the round bell-shaped cloud: every coordinate is a standard
+      normal number, independent of the others, same spread in every direction.}
+    \gl{Projection}{$z\cdot u$ for a unit vector $u$: the cloud's ``shadow'' on one line (drawing iii).}
+    \gl{Characteristic function}{$\varphi(t)=\mathbb E[e^{itX}]$, a ``fingerprint'' of a distribution: two
+      distributions are equal exactly when their fingerprints are. For $\mathcal N(0,1)$ it is $e^{-t^2/2}$;
+      from 128 samples one uses their average of $e^{itx}$.}
+    \gl{Epps--Pulley test}{a test of ``is this sample Gaussian?'': the squared gap between the sample's
+      fingerprint and the Gaussian's, weighted and summed over $t$. Zero means it looks Gaussian.}
+    \gl{Cram\'er--Wold theorem}{a cloud in many dimensions is fully described by all its 1-D shadows. So if
+      every shadow is Gaussian, the cloud is; 1024 random directions approximate ``every''.}
+    \textbf{\small Planning terms}\\[3pt]
+    \gl{CEM (cross-entropy method)}{search by repeating ``sample many plans, keep the best, refit the
+      sampling distribution''; needs no gradients.}
+    \gl{Inference mode}{PyTorch's \texttt{torch.inference\_mode()}: no gradients are tracked, which saves memory
+      and time when planning.}
+    \gl{MPC (model predictive control)}{plan a few steps ahead, carry out the plan, look again, replan; this
+      corrects for the model's mistakes.}
+    \gl{Horizon $H$}{how many model steps ahead a plan looks (5).}
+    \gl{Env step, frame skip}{the simulator advances in small \emph{environment steps}; the model sees every
+      5th frame, so one model step $=$ 5 env steps and one action block $=$ the 5 commands in between.}
+    \gl{Push-T}{a 2-D benchmark: a round agent pushes a T-shaped block into a target pose; each command is a
+      2-D target position.}};
+  \end{scope}
+\end{tikzpicture}
+\end{document}

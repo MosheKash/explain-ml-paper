@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!-- Source of one paper's interactive page. Build: python3 -I <skill-dir>/scripts/build_page.py this.src.html out.html
+     Fill every TODO. Full worked example: assets/examples/leworldmodel_page.src.html -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TODO-paper explained</title>
+<meta name="claude:search" content="TODO: two to four plain sentences on what the page is and what one can do in it.">
+<link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600;700&family=Figtree:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+{{KIT_CSS}}
+/* The story's own colours (the only place to restyle): deep hero ground, its text, one accent. */
+:root{--field:#123c69;--field-ink:#f6f8fb;--field-soft:#b9cde2;--accent:#ffb84d;--accent-ink:#1d1300}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:28px 48px;align-items:center}
+.hero canvas{display:block;width:100%}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+</style></head><body>
+
+<!-- First screen: title, the model as formulas (trained and deployed, each with the source of its right answer),
+     and one moving picture of the mechanism, drawn in the story's world. -->
+<header class="band field"><div class="hero"><div>
+<h1>TODO title</h1><p class="lead" style="margin-top:16px">TODO: what it does, in two sentences.</p>
+<div class="sig"><div><b>What is trained</b><div class="f"><i class="v">f</i>(<span class="arg"><dfn data-g="in1">TODO input</dfn></span>) → <span class="arg">TODO output</span></div><span class="soft">TODO: where the right answer comes from.</span></div>
+<div><b>What runs at the end</b><div class="f">TODO</div><span class="soft">TODO: how it differs from the trained function.</span></div></div></div>
+<div><canvas id="hero-c" role="img" aria-label="TODO"></canvas><p class="small" id="hero-say">TODO caption</p></div></div></header>
+
+<section class="band" id="story" data-nav="The story"><h2>One story for the whole paper</h2><p class="lead">TODO: the everyday scene.</p>
+<div class="analogy"><h3>Who is who</h3><div id="who"></div><p class="breaks"><b>Where the story breaks.</b> TODO</p></div></section>
+
+<section class="band tint" id="why" data-nav="Why this design"><h2>TODO: the difficulty, as a statement</h2><div class="two"><div><p>TODO problem, obvious approach, core idea</p></div><div><p>TODO earlier fixes, this paper's answer</p></div></div>
+<h3>Try it: TODO break it yourself</h3><div class="demo"><div><canvas id="d-c" role="img" aria-label="TODO"></canvas></div><div><div id="d-s"></div><div class="read" id="d-say"></div></div></div><p class="small">TODO: what is real and what is a toy in this demo.</p></section>
+
+<section class="band" id="parts" data-nav="The parts"><h2>The parts and how they fit</h2><p>Blue parts are trained, grey ones are fixed rules, pink ones are scores. Arrows show the order; a + joins from outside the chain.</p><div id="map"></div></section>
+<section class="band tint" id="training" data-nav="Training"><h2>Training: one batch, step by step</h2><div id="train"></div></section>
+<!-- One section per mechanism worth opening up (attention pattern, conditioning, codebook, noise schedule ...): words, small analogy, demo. -->
+<section class="band" id="inference" data-nav="Using it"><h2>TODO: using the trained model</h2><p>TODO: what differs from training.</p><div id="infer"></div></section>
+<section class="band tint" id="code" data-nav="The code"><h2>The code, drawn line by line</h2><div id="codemap"></div></section>
+<section class="band" id="results" data-nav="Results"><h2>TODO: the finding, losses included</h2><div id="r1"></div><p class="small">TODO: figure and table numbers</p></section>
+<section class="band tint" id="quiz" data-nav="Test yourself"><h2>Test yourself</h2><div id="qz"></div></section>
+<section class="band" id="figures" data-nav="Full figures"><h2>The full figures</h2><h3>Big picture</h3><div data-zoom="1"><img alt="Overview figure" src="{{img:TODO_overview.pdf}}"></div><h3>Everything, step by step</h3><div data-zoom="1.6"><img alt="Detailed figure" src="{{img:TODO.pdf}}"></div></section>
+<section class="band tint" id="sources" data-nav="Symbols and sources"><h2>Symbols, and where paper and code differ</h2><div class="two"><div><table id="sym"></table></div><div><table id="diff"></table><h3>Not checked</h3><p>TODO</p><h3>Sources</h3><p>TODO</p></div></div></section>
+
+<script>
+{{KIT_JS}}
+</script>
+<script>{
+const {$,$$}=Kit;
+Kit.bar();
+Kit.glossary({in1:{g:'The idea',t:'TODO term',d:'TODO plain definition, no undefined words.'}});
+$('#who').innerHTML=[['TODO in the story','TODO in the model']].map(([a,b])=>`<div class="maprow"><span>${a}</span><span>→</span><span>${b}</span></div>`).join('');
+Kit.modules('#map',[{name:'TODO function',job:'TODO',taught:'TODO',takes:'TODO',gives:'TODO',parts:[
+  {name:'TODO part',role:'learn',uses:['x'],makes:['y'],takes:'words first. <span class="sym">(x, shape)</span>',gives:'TODO',why:'TODO',steps:'Training step 1'}]}],{x:'TODO x',y:'TODO y'});
+Kit.stepper('#train',{w:1000,h:200,minw:800,label:'TODO',nodes:[{id:'x',x:120,y:100,role:'data',t:'input',at:1},{id:'f',x:320,y:100,role:'learn',t:'Encoder',s:'in words',h:56,at:2}],edges:[{a:'x',b:'f'}],
+  steps:[{t:'TODO',plain:'TODO',story:'TODO',spec:'TODO'},{t:'TODO',plain:'TODO',story:'TODO',spec:'TODO'}]});
+Kit.stepper('#infer',{w:1000,h:200,minw:800,label:'TODO',nodes:[{id:'x',x:120,y:100,role:'data',t:'input',at:1}],steps:[{t:'TODO',plain:'TODO',story:'TODO',spec:'TODO'}]});
+Kit.code('#codemap',[{sig:'Block.forward(x, c) → x',file:'model.py',open:1,is:'TODO: what the paper calls it',lines:[{c:'x = self.norm(x)',say:'TODO plain English',shape:'(B, T, d)',role:'learn'}]},{sig:'OtherClass(...)',unread:1,is:'Not checked: defined in TODO'}]);
+Kit.bars('#r1',[['This paper',90,1],['Baseline',70]]);
+Kit.quiz('#qz',[{q:'TODO',o:['TODO','TODO','TODO'],a:0,why:['TODO','TODO','TODO']}]);
+/* Demos: Kit.canvas('#id', height/width, (ctx,w,h)=>{...}) returns redraw(); Kit.slider('#id',{label,min,max,step,value,on});
+   Kit.whileVisible(el, fn, ms) for loops; Kit.css('--learn-e') for theme colours on canvas; Kit.still = reduced motion. */
+Kit.zoom();
+}</script></body></html>

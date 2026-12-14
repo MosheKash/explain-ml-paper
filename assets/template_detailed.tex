@@ -1,0 +1,92 @@
+% <MODEL> (<authors, year, arXiv id>): every step drawn explicitly, with plain-English notes.
+% Sources: paper <sections>; code <repo: files>. Concrete sizes: <setting>.
+% Build: bash <skill-dir>/scripts/build.sh <this file>
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc,fit}
+
+\definecolor{learn}{HTML}{CFE3F7}  % trained
+\definecolor{fixed}{HTML}{E6E6E6}  % not learned
+\definecolor{lossc}{HTML}{F6D3CF}  % loss / cost
+\definecolor{note}{HTML}{4A4A4A}   % exact specs
+\definecolor{eng}{HTML}{1F5E3A}    % plain English
+\definecolor{loop}{HTML}{B03A2E}   % loops, execution
+\definecolor{unused}{HTML}{9A9A9A} % computed but not used
+
+\newcommand{\eng}[1]{\\[2pt]{\color{eng}\footnotesize\itshape #1}} % plain-English line inside a node
+\newcommand{\spec}[1]{{\color{note}\footnotesize #1}}
+\definecolor{iocol}{HTML}{2B4C7E} % inputs -> outputs of a module
+% I/O line inside a module box: \io{$x$ (B,T,d)}{$y$ (B,T,d)}
+\newcommand{\io}[2]{\\[1pt]{\color{iocol}\scriptsize in: #1 $\to$ out: #2}}
+% Module-map card (words first; \sym{} for the grey symbol/shape aside):
+% \card{node}{x}{y top}{fill}{name (Steps)}{takes, in words}{gives, in words}{why: its job; what teaches it}
+\newcommand{\sym}[1]{{\color{note}\,(#1)}}
+\newcommand{\card}[8]{\node[card, fill=#4] (#1) at (#2,#3) {\textbf{#5}\\[2pt]
+  {\color{iocol}\textbf{takes}} #6\\[2pt]{\color{iocol}\textbf{gives}} #7\\[2pt]{\color{eng}\itshape\textbf{why:} #8}};}
+\newcommand{\gl}[2]{\textbf{#1}: #2\\[3pt]}                         % glossary entry
+
+\begin{document}
+\begin{tikzpicture}[x=1mm, y=1mm,
+    font=\sffamily\small,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=8mm, inner sep=3pt, text width=#1},
+    box/.default=24mm,
+    ln/.style={box=#1, fill=learn}, ln/.default=24mm,
+    fx/.style={box=#1, fill=fixed}, fx/.default=24mm,
+    ls/.style={box=#1, fill=lossc}, ls/.default=24mm,
+    img/.style={draw, fill=gray!12, minimum width=22mm, minimum height=13mm, align=center, inner sep=1pt},
+    vec/.style={draw, fill=white, minimum width=#1, minimum height=6mm, inner sep=1pt,
+      path picture={\foreach \i in {1,...,11}{\draw[gray!30]
+        ($(path picture bounding box.south west)!\i/12!(path picture bounding box.south east)$) -- ++(0,6mm);}}},
+    vec/.default=18mm,
+    copyvec/.style={vec=#1, dashed},
+    arr/.style={-{Stealth[length=2.2mm]}, thick},
+    thin arr/.style={-{Stealth[length=1.8mm]}},
+    lbl/.style={font=\sffamily\footnotesize, fill=white, inner sep=1pt, align=center},
+    stp/.style={anchor=west, align=left, text width=48mm, font=\sffamily\small},       % left step labels
+    specnode/.style={anchor=west, align=left, text width=64mm, font=\sffamily\footnotesize}, % right specs
+    title/.style={font=\sffamily\bfseries\Large, anchor=west},
+    card/.style={draw, rounded corners=2pt, anchor=north, align=left, text width=42mm, minimum height=38mm,
+      font=\sffamily\scriptsize, inner sep=2pt},
+    frame/.style={draw=iocol, rounded corners=4pt, thick, inner sep=3mm},
+    intro/.style={anchor=west, align=left, text width=280mm, text=eng, font=\sffamily\small\itshape},
+  ]
+  % Grid: left labels at x=-14, columns at \xa..\xd, specs at x=208. One y value per step.
+  \def\xa{60}\def\xb{100}\def\xc{140}\def\xd{180}
+
+  % ===== 0. WHY THIS DESIGN =====
+  % First line: the outermost function(s) as formulas, f(x_1,...,x_k) -> y, and where each target y comes from.
+  \node[title] at (-14,112) {0. Why this design (read this first)};
+  % paragraphs (bold lead-ins) at (-14,105) anchor north west, text width 160mm; mini drawings at x>=160
+
+  % ===== M. MODULE MAP: each learned function as a frame; its parts inside as cards, in data-flow order =====
+  % Frame header (job + what teaches it) at its top; input box on the left; output box at the end; loss card
+  % inside with its target arriving from its source. Nested frame for a part with parts of its own:
+  % \node[frame, fit=(c1)(c5)(enclabel)] {};  Arrows between cards at a fixed height below the card tops.
+  % In every later module box: \node[ln] {\textbf{Encoder}\io{current image $x$}{summary vector $z$ (B,d)}};
+
+  % ===== A. TRAINING =====
+  \node[title] at (-14,16) {A. Training: one batch, step by step};
+  \node[intro] at (-14,9) {Plain English: ...};
+  % \node[stp] at (-14,-8) {\textbf{Step 1 · ...}\eng{...}};
+  % one column per repeating unit (token / step / node ...): \foreach \x/\t in {\xa/1,\xb/2,\xc/3,\xd/4} ...
+  % \node[specnode] at (208,-8) {\spec{...}};
+
+  % ===== C. CODE MAP: the PyTorch code, drawn (always, when code exists) =====
+  % One frame per nn.Module class, titled with its real signature: \texttt{Block.forward(x, c)} -> x
+  % Boxes in forward() order, labelled as in the code (attribute: torch class + key args; functional calls with
+  % flags; tensor ops as code), each with a green plain-English line under it. Arrows carry tensor names and
+  % shapes; residuals as + nodes; loops as "x N" with the body in its own frame ("drawn below"). Paper-level
+  % names (AdaLN, FiLM, ...) are spelled out as the torch pieces that build them. Also draw the training step
+  % and the inference loop as code. Unread classes: dashed box "not checked: defined in <file>".
+  % \node[box=30mm, fill=learn] {\texttt{norm1}: \texttt{nn.LayerNorm}(192, no affine)\eng{each token to mean 0, spread 1}};
+
+  % ===== B. INFERENCE (generation / sampling / decoding / planning) =====
+  \begin{scope}[yshift=-332mm]
+  \node[title] at (-14,10) {B. Inference: step by step};
+  % symbol key, legend, sources
+  \end{scope}
+
+  % ===== GLOSSARY =====
+  % mini-diagrams in scopes, then three text columns of \gl{term}{plain definition}
+\end{tikzpicture}
+\end{document}

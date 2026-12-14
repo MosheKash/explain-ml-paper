@@ -1,0 +1,73 @@
+% LeWorldModel (Maes et al., arXiv 2603.19312), big picture. Exact figure: architecture_leworldmodel.tex
+% Build: bash <explain-ml-paper skill>/scripts/build.sh architecture_leworldmodel_overview.tex
+\documentclass[tikz,border=6pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\definecolor{learn}{HTML}{CFE3F7}
+\definecolor{fixed}{HTML}{E6E6E6}
+\definecolor{lossc}{HTML}{F6D3CF}
+\definecolor{loop}{HTML}{B03A2E}
+\definecolor{iocol}{HTML}{2B4C7E}
+\definecolor{eng}{HTML}{1F5E3A}
+\newcommand{\sig}[1]{\\[1pt]{\color{iocol}\scriptsize #1}}
+
+\begin{document}
+\begin{tikzpicture}[x=1mm, y=1mm,
+    font=\sffamily\small,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=10mm, text width=24mm, inner sep=2pt},
+    ln/.style={box, fill=learn}, fx/.style={box, fill=fixed}, ls/.style={box, fill=lossc},
+    arr/.style={-{Stealth[length=2.4mm]}, thick},
+    lbl/.style={font=\sffamily\scriptsize, fill=white, inner sep=1pt},
+    title/.style={font=\sffamily\bfseries, anchor=west},
+  ]
+  % ---- the two functions
+  \node[draw=iocol, thick, rounded corners=3pt, anchor=north west, align=left, text width=150mm, inner sep=2.5mm,
+    font=\sffamily\footnotesize] at (-10,42) {\textbf{Trained:}\quad $\hat z_{t+1} = f(\text{last 3 images},
+    \text{actions}) = \text{Predictor}(\text{Enc}(o),\ \text{Emb}(a))$\\
+    {\color{eng}\itshape target: $z_{t+1}=\text{Enc}(o_{t+1})$, the encoder's vector of the real next frame (no
+    labels); loss $=$ MSE $+\ \lambda\cdot$SIGReg}\\[3pt]
+    \textbf{Deployed:}\quad $a^\star_{1:H} \approx \arg\min_{a_{1:H}} \lVert \hat z_H(a_{1:H}) - \text{Enc}(o_g)\rVert^2$
+    \\{\color{eng}\itshape a search (CEM) over action plans with the frozen $f$; not trained, no target}};
+
+  % ---- training
+  \node[title] at (-10,14) {Training};
+  \node (ot) at (0,0) {$o_t$};
+  \node (ot1) at (0,-22) {$o_{t+1}$};
+  \node[ln] (e1) at (27,0) {Encoder\sig{image $\to$ $z$ (192)}};
+  \node[ln] (e2) at (27,-22) {Encoder\sig{image $\to$ $z$ (192)}};
+  \node at (27,-11) {\footnotesize\itshape same weights};
+  \node[ln] (p) at (76,0) {Predictor\sig{$z_t$ + action $\to$ next $z$}};
+  \node (at) at (76,14) {$a_t$};
+  \node[ls] (mse) at (124,-11) {MSE\sig{guess, real $\to$ number}};
+  \node[ls] (sig) at (76,-22) {SIGReg\sig{all $z$ $\to$ number}};
+  \draw[arr] (ot) -- (e1);
+  \draw[arr] (e1) -- node[lbl, above] {$z_t$} (p);
+  \draw[arr] (at) -- node[lbl, right] {action} (p);
+  \draw[arr] (p) -| node[lbl, pos=0.25, above] {$\hat z_{t+1}$} (mse);
+  \draw[arr] (ot1) -- (e2);
+  \draw[arr] (e2) -- node[lbl, above] {$z_{t+1}$} (sig);
+  \draw[arr] (e2.south) -- ++(0,-5) -| node[lbl, pos=0.25, below] {$z_{t+1}$ (target)} (mse.south);
+  \node[font=\sffamily\footnotesize, anchor=west] at (127,-23) {loss $=$ MSE $+\ \lambda\cdot$SIGReg};
+
+  % ---- planning
+  \begin{scope}[yshift=-76mm]
+  \node[title] at (-10,28) {Planning};
+  \node (o1) at (0,0) {$o_1$};
+  \node (og) at (0,-22) {$o_g$};
+  \node[ln] (e1) at (27,0) {Encoder\sig{image $\to$ vector}};
+  \node[ln] (e2) at (27,-22) {Encoder\sig{goal image $\to$ vector}};
+  \node[ln] (p) at (76,0) {Predictor, $\times H$\sig{$z_1$ + plan $\to$ end $\hat z_H$}};
+  \node[ls] (c) at (124,-11) {Cost\sig{$\lVert \hat z_H - z_g\rVert^2$}};
+  \node[fx] (cem) at (76,18) {CEM\sig{costs $\to$ new plans}};
+  \draw[arr] (o1) -- (e1);
+  \draw[arr] (e1) -- node[lbl, above] {$z_1$} (p);
+  \draw[arr] (p) -| node[lbl, pos=0.25, above] {$\hat z_H$} (c.north);
+  \draw[arr] (og) -- (e2);
+  \draw[arr] (e2.south) -- ++(0,-5) -| node[lbl, pos=0.25, below] {$z_g$} (c.south);
+  \draw[arr] (cem) -- node[lbl, right] {plans $a_{1:H}$} (p);
+  \draw[arr, loop] (cem.west) -- node[lbl, above] {best $a_{1:H}$ $\to$ robot, replan} ++(-30,0);
+  \draw[arr, loop] (c.east) -- ++(6,0) |- node[lbl, pos=0.75, above] {cost per plan} (cem.east);
+  \end{scope}
+\end{tikzpicture}
+\end{document}
