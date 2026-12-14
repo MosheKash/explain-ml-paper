@@ -8,7 +8,7 @@ an overview and a fully detailed one.
 
 ```bash
 mkdir -p ~/.claude/skills
-git clone <this-repo-url> ~/.claude/skills/explain-ml-paper
+git clone https://github.com/MosheKash/explain-ml-paper.git ~/.claude/skills/explain-ml-paper
 ```
 
 Start a new Claude Code session, then:
