@@ -44,9 +44,9 @@ An **overview** that fits on one screen:
 <img src="assets/screenshots/figure_overview.png" alt="Overview figure" width="640">
 
 And a **detailed** figure with every module, step, loss and term
-([full PDF](assets/examples/leworldmodel_detailed.pdf)). This is one panel of it:
+([full PDF](assets/examples/leworldmodel_detailed.pdf)). This is how it starts:
 
-![Module map panel of the detailed figure](assets/screenshots/figure_detailed.png)
+![Opening panels of the detailed figure, in the page viewer](assets/screenshots/figure_detailed.png)
 
 The page also has hover definitions for technical terms and a quiz. Afterwards you can ask follow-up questions or have
 your own notes reviewed.
